@@ -77,8 +77,8 @@ export async function POST(_request: NextRequest, context: RouteContext) {
         return issueResult;
       },
       {
-        maxWait: 10000,
-        timeout: 20000,
+        maxWait: 15000,
+        timeout: 60000,
         isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
       }
     );
