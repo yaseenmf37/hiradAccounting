@@ -187,22 +187,44 @@ async function findExistingReturn(
   };
 }
 
+function logStep(stage: string, data?: Record<string, unknown>) {
+  console.log(`[SALES_RETURN][${stage}]`, JSON.stringify(data ?? {}));
+}
+
+function logError(stage: string, error: unknown, context?: Record<string, unknown>) {
+  const err = error as Error & { code?: string; meta?: Record<string, unknown> };
+  console.error(`[SALES_RETURN][${stage}][ERROR]`, JSON.stringify({
+    ...context,
+    name: err?.name ?? "Unknown",
+    message: err?.message ?? String(error),
+    code: err?.code ?? undefined,
+    meta: err?.meta ?? undefined,
+    stack: err?.stack ?? undefined,
+  }));
+}
+
 export async function POST(request: Request, context: RouteContext) {
   let businessId: string | null = null;
   let invoiceId: string | null = null;
   let requestHash: string | null = null;
   let idempotencyKey: string | null = null;
+  const requestId = crypto.randomUUID().slice(0, 8);
 
   try {
+    logStep("START", { requestId });
     const user = await getCurrentUser();
     if (!user || user.role !== "BUSINESS_OWNER" || !user.business?.isActive) {
+      logStep("AUTH_FAILED", { requestId, reason: "no_user_or_inactive" });
       return NextResponse.json({ message: "دسترسی غیرمجاز است." }, { status: 401 });
     }
 
     const parsed = requestSchema.safeParse(await request.json());
     if (!parsed.success) {
+      logStep("VALIDATION_FAILED", { requestId, errors: parsed.error.flatten() });
       return NextResponse.json({ message: "اطلاعات مرجوعی معتبر نیست." }, { status: 400 });
     }
+    logStep("VALIDATION_OK", { requestId });
+
     invoiceId = (await context.params).invoiceId;
     businessId = user.business.id;
     idempotencyKey = parsed.data.idempotencyKey;
@@ -210,6 +232,8 @@ export async function POST(request: Request, context: RouteContext) {
     const tenantId = user.business.id;
     const requestKey = parsed.data.idempotencyKey;
     const fingerprint = hashRequest(invoiceId, parsed.data.items, parsed.data);
+
+    logStep("PARAMS_RESOLVED", { requestId, businessId, invoiceId });
 
     let refundAmount: bigint;
     try {
@@ -252,6 +276,7 @@ export async function POST(request: Request, context: RouteContext) {
       return NextResponse.json({ message: "تاریخ سررسید چک نمی‌تواند قبل از تاریخ صدور باشد." }, { status: 400 });
     }
 
+    logStep("IDEMPOTENCY_CHECK_START", { requestId, businessId, idempotencyKey });
     const existing = await findExistingReturn(prisma, tenantId, requestKey);
     if (existing) {
       const hashRows = await prisma.$queryRaw<{ invoiceId: string; idempotencyRequestHash: string | null }[]>`
@@ -259,12 +284,17 @@ export async function POST(request: Request, context: RouteContext) {
         FROM "SalesReturn" WHERE "id" = ${existing.id} AND "businessId" = ${tenantId}
       `;
       if (existing.invoiceId !== invoiceId || hashRows[0]?.idempotencyRequestHash !== fingerprint) {
+        logStep("IDEMPOTENCY_CONFLICT", { requestId, existingInvoiceId: existing.invoiceId });
         return NextResponse.json({ message: "کلید idempotency برای درخواست دیگری استفاده شده است." }, { status: 409 });
       }
+      logStep("IDEMPOTENCY_RETURN_EXISTING", { requestId, returnId: existing.id });
       return NextResponse.json({ salesReturn: existing, message: "این مرجوعی قبلاً ثبت شده است." });
     }
+    logStep("IDEMPOTENCY_OK", { requestId });
 
+    logStep("TRANSACTION_START", { requestId, businessId, invoiceId });
     const result = await prisma.$transaction(async (tx) => {
+      logStep("INVOICE_LOCK_START", { requestId, invoiceId });
       const invoiceRows = await tx.$queryRaw<{
         id: string;
         businessId: string;
@@ -281,9 +311,12 @@ export async function POST(request: Request, context: RouteContext) {
       `;
       const invoice = invoiceRows[0];
       if (!invoice || invoice.type !== "SALE" || invoice.status !== "ISSUED") {
+        logStep("INVOICE_NOT_FOUND_OR_INVALID", { requestId, invoiceId, found: !!invoice, type: invoice?.type, status: invoice?.status });
         throw new Error("SALES_INVOICE_NOT_ISSUED");
       }
+      logStep("INVOICE_LOCK_OK", { requestId, invoiceId, invoiceNumber: invoice.invoiceNumber });
 
+      logStep("DUPLICATE_CHECK_START", { requestId });
       const duplicate = await findExistingReturn(tx, tenantId, requestKey);
       if (duplicate) {
         const duplicateHash = await tx.$queryRaw<{ idempotencyRequestHash: string | null }[]>`
@@ -293,9 +326,12 @@ export async function POST(request: Request, context: RouteContext) {
         if (duplicate.invoiceId !== invoiceId || duplicateHash[0]?.idempotencyRequestHash !== fingerprint) {
           throw new Error("IDEMPOTENCY_CONFLICT");
         }
+        logStep("DUPLICATE_RETURN_FOUND", { requestId, returnId: duplicate.id });
         return duplicate;
       }
+      logStep("DUPLICATE_CHECK_OK", { requestId });
 
+      logStep("ITEMS_LOCK_START", { requestId, invoiceId });
       const itemRows = await tx.$queryRaw<{
         id: string;
         productId: string;
@@ -317,8 +353,13 @@ export async function POST(request: Request, context: RouteContext) {
         ORDER BY item."id"
         FOR UPDATE OF item
       `;
-      if (itemRows.length === 0) throw new Error("SALES_INVOICE_EMPTY");
+      if (itemRows.length === 0) {
+        logStep("INVOICE_EMPTY", { requestId, invoiceId });
+        throw new Error("SALES_INVOICE_EMPTY");
+      }
+      logStep("ITEMS_LOCK_OK", { requestId, itemCount: itemRows.length });
 
+      logStep("PRIOR_RETURNS_FETCH", { requestId, invoiceId });
       const priorRows = await tx.$queryRaw<{
         invoiceItemId: string;
         quantity: Prisma.Decimal;
@@ -342,13 +383,17 @@ export async function POST(request: Request, context: RouteContext) {
           cost: (previous?.cost ?? 0n) + row.inventoryCost,
         });
       }
+      logStep("PRIOR_RETURNS_OK", { requestId, priorCount: priorRows.length });
 
+      logStep("QUANTITY_VALIDATION_START", { requestId });
       const requested = new Map<string, Prisma.Decimal>();
       for (const item of parsed.data.items) {
         const quantity = new Prisma.Decimal(item.quantity);
         if (quantity.lessThanOrEqualTo(0)) throw new Error("INVALID_RETURN_QUANTITY");
         requested.set(item.invoiceItemId, (requested.get(item.invoiceItemId) ?? new Prisma.Decimal(0)).add(quantity));
       }
+      logStep("QUANTITY_VALIDATION_OK", { requestId, requestedItems: requested.size });
+
       const weights = itemRows.map((item) => item.total);
       const allocationWeights = weights.every((weight) => weight === 0n)
         ? itemRows.map((item) => BigInt(item.quantity.mul(1000).toFixed(0)))
@@ -359,6 +404,7 @@ export async function POST(request: Request, context: RouteContext) {
         amount: allocatedAmounts[index],
       }]));
 
+      logStep("RETURN_LINES_CALCULATION_START", { requestId });
       const returnLines: {
         invoiceItemId: string;
         productId: string;
@@ -371,8 +417,12 @@ export async function POST(request: Request, context: RouteContext) {
       let total = 0n;
 
       for (const [itemId, quantity] of requested) {
+        logStep("RETURN_LINE_PROCESS", { requestId, itemId, quantity: quantity.toString() });
         const original = originalById.get(itemId);
-        if (!original) throw new Error("RETURN_ITEM_NOT_IN_INVOICE");
+        if (!original) {
+          logStep("RETURN_ITEM_NOT_IN_INVOICE", { requestId, itemId });
+          throw new Error("RETURN_ITEM_NOT_IN_INVOICE");
+        }
         const previous = priorByItem.get(itemId) ?? {
           quantity: new Prisma.Decimal(0),
           amount: 0n,
@@ -380,6 +430,14 @@ export async function POST(request: Request, context: RouteContext) {
         };
         const remainingQuantity = original.item.costedQuantity.sub(previous.quantity);
         if (remainingQuantity.lessThanOrEqualTo(0) || quantity.greaterThan(remainingQuantity)) {
+          logStep("RETURN_QUANTITY_EXCEEDED", { 
+            requestId, 
+            itemId, 
+            requested: quantity.toString(), 
+            remaining: remainingQuantity.toString(),
+            costedQuantity: original.item.costedQuantity.toString(),
+            previousQuantity: previous.quantity.toString()
+          });
           throw new Error("RETURN_QUANTITY_EXCEEDED");
         }
 
@@ -414,6 +472,7 @@ export async function POST(request: Request, context: RouteContext) {
             ? remainingCost
             : prorateAmount(remainingCost, returnedCostedQuantity, remainingCostedQuantity);
         if (amount < 0n || inventoryCost < 0n || inventoryCost > MAX_CURRENCY_RIAL) {
+          logStep("RETURN_AMOUNT_INVALID", { requestId, itemId, amount: amount.toString(), inventoryCost: inventoryCost.toString() });
           throw new Error("RETURN_AMOUNT_INVALID");
         }
         returnLines.push({
@@ -427,10 +486,17 @@ export async function POST(request: Request, context: RouteContext) {
         });
         total += amount;
       }
-      if (refundAmount > total) throw new Error("REFUND_EXCEEDS_RETURN");
+      logStep("RETURN_LINES_CALCULATION_OK", { requestId, lineCount: returnLines.length, total: total.toString() });
+
+      if (refundAmount > total) {
+        logStep("REFUND_EXCEEDS_RETURN", { requestId, refundAmount: refundAmount.toString(), returnTotal: total.toString() });
+        throw new Error("REFUND_EXCEEDS_RETURN");
+      }
 
       const returnId = randomUUID();
       const returnNumber = `${invoice.invoiceNumber}-R-${randomUUID().slice(0, 8).toUpperCase()}`;
+      logStep("RETURN_CREATE_START", { requestId, returnId, returnNumber });
+
       await tx.$executeRaw`
         INSERT INTO "SalesReturn"
           ("id", "businessId", "invoiceId", "returnNumber", "total", "description",
@@ -441,6 +507,7 @@ export async function POST(request: Request, context: RouteContext) {
 
       const createdItems = [];
       for (const line of returnLines) {
+        logStep("PRODUCT_LOCK_START", { requestId, productId: line.productId });
         const products = await tx.$queryRaw<{
           stock: Prisma.Decimal;
           inventoryValue: bigint;
@@ -452,7 +519,12 @@ export async function POST(request: Request, context: RouteContext) {
           FOR UPDATE
         `;
         const product = products[0];
-        if (!product) throw new Error("RETURN_PRODUCT_NOT_FOUND");
+        if (!product) {
+          logStep("RETURN_PRODUCT_NOT_FOUND", { requestId, productId: line.productId });
+          throw new Error("RETURN_PRODUCT_NOT_FOUND");
+        }
+        logStep("PRODUCT_LOCK_OK", { requestId, productId: line.productId, stock: product.stock.toString() });
+
         const inventory = addInventoryStock(
           product.stock,
           product.inventoryValue,
@@ -461,6 +533,7 @@ export async function POST(request: Request, context: RouteContext) {
         );
         const { stock, inventoryValue } = inventory;
         if (inventoryValue < 0n || inventoryValue > MAX_CURRENCY_RIAL) {
+          logStep("AMOUNT_OVERFLOW", { requestId, productId: line.productId, inventoryValue: inventoryValue.toString() });
           throw new Error("AMOUNT_OVERFLOW");
         }
         const averageCost = inventory.averageCost;
@@ -470,6 +543,7 @@ export async function POST(request: Request, context: RouteContext) {
               "averageCost" = ${averageCost}, "updatedAt" = CURRENT_TIMESTAMP
           WHERE "id" = ${line.productId} AND "businessId" = ${businessId}
         `;
+
         const itemId = randomUUID();
         await tx.$executeRaw`
           INSERT INTO "SalesReturnItem"
@@ -479,6 +553,7 @@ export async function POST(request: Request, context: RouteContext) {
             ${line.invoiceItemId}, ${line.productId}, ${line.quantity}, ${line.amount},
             ${line.inventoryCost})
         `;
+
         const movementRows = await tx.$queryRaw<{
           id: string;
           businessId: string;
@@ -508,9 +583,11 @@ export async function POST(request: Request, context: RouteContext) {
           product: { name: line.productName, unit: line.productUnit },
         });
       }
+      logStep("RETURN_ITEMS_CREATED", { requestId, count: createdItems.length });
 
       let createdPayments: ReturnPaymentRow[] = [];
       if (refundAmount > 0n) {
+        logStep("PAYMENT_CREATE_START", { requestId, returnId, refundAmount: refundAmount.toString() });
         const method = parsed.data.refundMethod!;
         const checkIssuedAt = parsed.data.refundCheckIssuedAt
           ? new Date(`${parsed.data.refundCheckIssuedAt}T00:00:00.000Z`)
@@ -548,7 +625,10 @@ export async function POST(request: Request, context: RouteContext) {
             ? parsed.data.refundDestinationDetails ?? null
             : null,
         }];
+        logStep("PAYMENT_CREATE_OK", { requestId, paymentId });
       }
+
+      logStep("TRANSACTION_COMMIT_OK", { requestId, returnId, returnNumber });
       return {
         id: returnId,
         invoiceId,
@@ -566,11 +646,15 @@ export async function POST(request: Request, context: RouteContext) {
       };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
+    logStep("SUCCESS", { requestId, returnId: result.id, returnNumber: result.returnNumber });
     return NextResponse.json({ salesReturn: result, message: "مرجوعی فروش ثبت شد." }, { status: 201 });
   } catch (error) {
+    logError("CATCH", error, { requestId, businessId, invoiceId });
+
     if (error instanceof Prisma.PrismaClientKnownRequestError &&
       (error.code === "P2034" || error.code === "P2002") &&
       businessId && idempotencyKey && invoiceId && requestHash) {
+      logStep("PRISMA_CONCURRENCY_ERROR", { requestId, code: error.code });
       const existing = await findExistingReturn(prisma, businessId, idempotencyKey);
       if (existing) {
         const hashRows = await prisma.$queryRaw<{ idempotencyRequestHash: string | null }[]>`
@@ -583,6 +667,21 @@ export async function POST(request: Request, context: RouteContext) {
         return NextResponse.json({ message: "کلید idempotency برای درخواست دیگری استفاده شده است." }, { status: 409 });
       }
       return NextResponse.json({ message: "اطلاعات هم‌زمان تغییر کرده است؛ فاکتور را دوباره بارگذاری و تلاش کنید." }, { status: 409 });
+    }
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      logStep("PRISMA_ERROR", { requestId, code: error.code, message: error.message });
+      if (error.code === "P40001") {
+        return NextResponse.json({ message: "عملیات به‌هم‌ریختگی هم‌زمانی داشت. دوباره تلاش کنید." }, { status: 409 });
+      }
+      if (error.code === "P2028") {
+        return NextResponse.json({ message: "تراکنش دیتابیس منقضی شد (timeout). دوباره تلاش کنید." }, { status: 409 });
+      }
+      if (error.code === "P2003") {
+        return NextResponse.json({ message: "ارجاع نامعتبر به کسب‌وکار، کالا، مشتری یا پرداخت." }, { status: 400 });
+      }
+      if (error.code === "P2025") {
+        return NextResponse.json({ message: "فاکتور یا کالا پیدا نشد." }, { status: 404 });
+      }
     }
     const knownErrors: Record<string, { status: number; message: string }> = {
       SALES_INVOICE_NOT_ISSUED: { status: 404, message: "فاکتور فروش صادرشده پیدا نشد." },
@@ -599,9 +698,9 @@ export async function POST(request: Request, context: RouteContext) {
     };
     if (error instanceof Error && knownErrors[error.message]) {
       const response = knownErrors[error.message];
+      logStep("DOMAIN_ERROR_MAPPED", { requestId, error: error.message, status: response.status });
       return NextResponse.json({ message: response.message }, { status: response.status });
     }
-    console.error("POST /api/invoices/[invoiceId]/sales-returns:", error);
     return NextResponse.json({ message: "ثبت مرجوعی فروش انجام نشد." }, { status: 500 });
   }
 }

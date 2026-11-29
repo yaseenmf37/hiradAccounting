@@ -19,10 +19,32 @@ function serializeInvoice(invoice: {
   return { ...invoice, total: invoice.total.toString() };
 }
 
+function logStep(stage: string, data?: Record<string, unknown>) {
+  console.log(`[ISSUE_INVOICE][${stage}]`, JSON.stringify(data ?? {}));
+}
+
+function logError(stage: string, error: unknown, context?: Record<string, unknown>) {
+  const err = error as Error & { code?: string; meta?: Record<string, unknown> };
+  console.error(`[ISSUE_INVOICE][${stage}][ERROR]`, JSON.stringify({
+    ...context,
+    name: err?.name ?? "Unknown",
+    message: err?.message ?? String(error),
+    code: err?.code ?? undefined,
+    meta: err?.meta ?? undefined,
+    stack: err?.stack ?? undefined,
+  }));
+}
+
 export async function POST(_request: NextRequest, context: RouteContext) {
+  const requestId = crypto.randomUUID().slice(0, 8);
+  let businessId: string | null = null;
+  let invoiceId: string | null = null;
+
   try {
+    logStep("START", { requestId });
     const user = await getCurrentUser();
     if (!user) {
+      logStep("AUTH_FAILED", { requestId, reason: "no_user" });
       return NextResponse.json(
         { message: "لطفاً وارد حساب کاربری شوید." },
         { status: 401 }
@@ -30,26 +52,45 @@ export async function POST(_request: NextRequest, context: RouteContext) {
     }
     const business = user.business;
     if (user.role !== "BUSINESS_OWNER" || !business?.isActive) {
+      logStep("AUTH_FAILED", { requestId, reason: "not_owner_or_inactive", role: user.role, businessActive: business?.isActive });
       return NextResponse.json(
         { message: "دسترسی به این بخش مجاز نیست." },
         { status: 403 }
       );
     }
 
-    const { invoiceId } = await context.params;
+    businessId = business.id;
+    const invoiceIdParam = (await context.params).invoiceId;
+    if (!invoiceIdParam) {
+      logStep("INVALID_PARAMS", { requestId, reason: "missing_invoice_id" });
+      return NextResponse.json({ message: "شناسه فاکتور نامعتبر است." }, { status: 400 });
+    }
+    invoiceId = invoiceIdParam;
+    logStep("AUTH_OK", { requestId, businessId, invoiceId });
+
+    logStep("TRANSACTION_START", { requestId, businessId, invoiceId });
     const result = await prisma.$transaction(
-      (tx) => issueInvoiceInTransaction(tx, business.id, invoiceId),
+      async (tx) => {
+        logStep("ISSUE_TRANSACTION_START", { requestId, businessId, invoiceId });
+        const issueResult = await issueInvoiceInTransaction(tx, business.id, invoiceId!);
+        logStep("ISSUE_TRANSACTION_OK", { requestId, businessId, invoiceId });
+        return issueResult;
+      },
       {
         maxWait: 10000,
         timeout: 20000,
         isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
       }
     );
+    logStep("TRANSACTION_COMMIT_OK", { requestId, businessId, invoiceId, result: !!result });
+
     return NextResponse.json({
       message: "فاکتور با موفقیت صادر شد.",
       invoice: result ? serializeInvoice(result) : null,
     });
   } catch (error) {
+    logError("CATCH", error, { requestId, businessId, invoiceId });
+
     if (error instanceof Error) {
       const knownErrors: Record<string, { message: string; status: number }> = {
         INVOICE_NOT_FOUND: { message: "فاکتور پیدا نشد.", status: 404 },
@@ -104,19 +145,51 @@ export async function POST(_request: NextRequest, context: RouteContext) {
       };
       const known = knownErrors[error.message];
       if (known) {
+        logStep("DOMAIN_ERROR_MAPPED", { requestId, error: error.message, status: known.status });
         return NextResponse.json({ message: known.message }, { status: known.status });
       }
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === "P2034"
-      ) {
+    }
+
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      logStep("PRISMA_ERROR", { requestId, code: error.code, message: error.message });
+      if (error.code === "P2034") {
         return NextResponse.json(
           { message: "موجودی هم‌زمان تغییر کرده است. دوباره تلاش کنید." },
           { status: 409 }
         );
       }
+      if (error.code === "P40001") {
+        return NextResponse.json(
+          { message: "عملیات به‌هم‌ریختگی هم‌زمانی داشت. دوباره تلاش کنید." },
+          { status: 409 }
+        );
+      }
+      if (error.code === "P2028") {
+        return NextResponse.json(
+          { message: "تراکنش دیتابیس منقضی شد (timeout). دوباره تلاش کنید." },
+          { status: 409 }
+        );
+      }
+      if (error.code === "P2002") {
+        return NextResponse.json(
+          { message: "مورد تکراری یافت شد." },
+          { status: 409 }
+        );
+      }
+      if (error.code === "P2003") {
+        return NextResponse.json(
+          { message: "ارجاع نامعتبر به کسب‌وکار، کالا، مشتری یا پرداخت." },
+          { status: 400 }
+        );
+      }
+      if (error.code === "P2025") {
+        return NextResponse.json(
+          { message: "فاکتور یا کالای مرتبط پیدا نشد." },
+          { status: 404 }
+        );
+      }
     }
-    console.error("Issue invoice error:", error);
+
     return NextResponse.json({ message: "خطا در صدور فاکتور." }, { status: 500 });
   }
 }
