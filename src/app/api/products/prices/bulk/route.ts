@@ -75,6 +75,13 @@ export async function PATCH(request: NextRequest) {
 
     return NextResponse.json({ products: result });
   } catch (error) {
+    console.error("BULK PRICE ERROR:", {
+  name: error instanceof Error ? error.name : "Unknown",
+  message: error instanceof Error ? error.message : error,
+  code: (error as Prisma.PrismaClientKnownRequestError)?.code,
+  meta: (error as Prisma.PrismaClientKnownRequestError)?.meta,
+  stack: error instanceof Error ? error.stack : undefined,
+});
     if (error instanceof Error && error.message === "PRODUCT_NOT_FOUND") {
       return NextResponse.json({ message: "یک یا چند کالا پیدا نشد یا فعال نیست." }, { status: 404 });
     }
