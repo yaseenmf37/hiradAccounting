@@ -321,22 +321,26 @@ export async function issueInvoiceInTransaction(
       });
       const updateStart = Date.now();
       
-      // Build a single UPDATE query with CASE statements
+      // Build parameterized query with proper numeric casting for costedQuantity
       const caseCostOfGoodsSold = invoiceItemCostUpdates
-        .map(u => `WHEN '${u.id}' THEN ${u.costOfGoodsSold}`)
+        .map((u, idx) => `WHEN $${idx * 3 + 1} THEN $${idx * 3 + 2}`)
         .join(" ");
       const caseCostedQuantity = invoiceItemCostUpdates
-        .map(u => `WHEN '${u.id}' THEN '${u.costedQuantity.toString()}'`)
+        .map((u, idx) => `WHEN $${idx * 3 + 1} THEN $${idx * 3 + 3}::numeric`)
         .join(" ");
-      const ids = invoiceItemCostUpdates.map(u => `'${u.id}'`).join(", ");
+      const inClauseParams = invoiceItemCostUpdates.map((_, idx) => `$${idx * 3 + 1}`).join(", ");
       
-      const updateResult = await tx.$executeRawUnsafe(`
+      const sql = `
         UPDATE "InvoiceItem"
         SET 
           "costOfGoodsSold" = CASE "id" ${caseCostOfGoodsSold} END,
           "costedQuantity" = CASE "id" ${caseCostedQuantity} END
-        WHERE "id" IN (${ids})
-      `);
+        WHERE "id" IN (${inClauseParams})
+      `;
+      
+      const params = invoiceItemCostUpdates.flatMap(u => [u.id, u.costOfGoodsSold, u.costedQuantity.toString()]);
+      
+      const updateResult = await tx.$executeRawUnsafe(sql, ...params);
       
       // Verify all rows were updated
       if (Number(updateResult) !== invoiceItemCostUpdates.length) {
