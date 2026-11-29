@@ -22,7 +22,8 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ message: "اطلاعات افزایش قیمت معتبر نیست." }, { status: 400 });
     }
     const { productIds, field, percent } = parsed.data;
-    const basisPoints = new Prisma.Decimal(percent).mul(100).toNumber();
+    const basisPointsDecimal = new Prisma.Decimal(percent).mul(100);
+    const basisPoints = basisPointsDecimal.toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP).toNumber();
     if (!Number.isInteger(basisPoints) || basisPoints <= 0 || basisPoints > 99999) {
       return NextResponse.json({ message: "درصد افزایش باید بیشتر از صفر و حداکثر ۹۹۹٫۹۹ باشد." }, { status: 400 });
     }
@@ -48,7 +49,6 @@ export async function PATCH(request: NextRequest) {
           where: {
             id: product.id,
             businessId: user.business!.id,
-            ...(field === "PURCHASE" ? { purchasePrice: oldPrice } : { salePrice: oldPrice }),
           },
           data: field === "PURCHASE" ? { purchasePrice: newPrice } : { salePrice: newPrice },
         });
@@ -71,17 +71,17 @@ export async function PATCH(request: NextRequest) {
         });
       }
       return updated;
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    });
 
     return NextResponse.json({ products: result });
-  } catch (error) {
+} catch (error) {
     console.error("BULK PRICE ERROR:", {
-  name: error instanceof Error ? error.name : "Unknown",
-  message: error instanceof Error ? error.message : error,
-  code: (error as Prisma.PrismaClientKnownRequestError)?.code,
-  meta: (error as Prisma.PrismaClientKnownRequestError)?.meta,
-  stack: error instanceof Error ? error.stack : undefined,
-});
+      name: error instanceof Error ? error.name : "Unknown",
+      message: error instanceof Error ? error.message : error,
+      code: (error as Prisma.PrismaClientKnownRequestError)?.code,
+      meta: (error as Prisma.PrismaClientKnownRequestError)?.meta,
+      stack: error instanceof Error ? error.stack : undefined,
+    });
     if (error instanceof Error && error.message === "PRODUCT_NOT_FOUND") {
       return NextResponse.json({ message: "یک یا چند کالا پیدا نشد یا فعال نیست." }, { status: 404 });
     }
@@ -90,6 +90,17 @@ export async function PATCH(request: NextRequest) {
     }
     if (error instanceof Error && error.message === "PRICE_OVERFLOW") {
       return NextResponse.json({ message: "قیمت جدید از محدوده مجاز سامانه بیشتر می‌شود." }, { status: 400 });
+    }
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      if (error.code === "P40001") {
+        return NextResponse.json({ message: "عملیات به‌هم‌ریختگی هم‌زمانی داشت. دوباره تلاش کنید." }, { status: 409 });
+      }
+      if (error.code === "P2034") {
+        return NextResponse.json({ message: "قیمت کالا هم‌زمان تغییر کرده است؛ فهرست را تازه‌سازی کنید." }, { status: 409 });
+      }
+      if (error.code === "P2002") {
+        return NextResponse.json({ message: "تاریخچه قیمت تکراری است." }, { status: 409 });
+      }
     }
     console.error("PATCH /api/products/prices/bulk:", error);
     return NextResponse.json({ message: "افزایش گروهی قیمت انجام نشد." }, { status: 500 });
