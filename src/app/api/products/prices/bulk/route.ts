@@ -10,41 +10,82 @@ const schema = z.object({
   percent: z.string().regex(/^\d{1,3}(\.\d{1,2})?$/),
 });
 
+function logStep(stage: string, data?: Record<string, unknown>) {
+  console.log(`[BULK_PRICE][${stage}]`, JSON.stringify(data ?? {}));
+}
+
+function logError(stage: string, error: unknown) {
+  const err = error as Error & { code?: string; meta?: Record<string, unknown> };
+  console.error(`[BULK_PRICE][${stage}][ERROR]`, JSON.stringify({
+    name: err?.name ?? "Unknown",
+    message: err?.message ?? String(error),
+    code: err?.code ?? undefined,
+    meta: err?.meta ?? undefined,
+    stack: err?.stack ?? undefined,
+  }));
+}
+
 export async function PATCH(request: NextRequest) {
+  const requestId = crypto.randomUUID().slice(0, 8);
+  logStep("START", { requestId });
+
   try {
+    logStep("AUTH_START");
     const user = await getCurrentUser();
     if (!user || user.role !== "BUSINESS_OWNER" || !user.business?.isActive) {
+      logStep("AUTH_FAILED", { hasUser: !!user, role: user?.role, businessActive: user?.business?.isActive });
       return NextResponse.json({ message: "دسترسی غیرمجاز است." }, { status: 401 });
     }
+    logStep("AUTH_OK", { userId: user.id, businessId: user.business.id });
 
+    logStep("VALIDATION_START");
     const parsed = schema.safeParse(await request.json());
     if (!parsed.success) {
+      logStep("VALIDATION_FAILED", { errors: parsed.error.flatten() });
       return NextResponse.json({ message: "اطلاعات افزایش قیمت معتبر نیست." }, { status: 400 });
     }
     const { productIds, field, percent } = parsed.data;
     const basisPointsDecimal = new Prisma.Decimal(percent).mul(100);
     const basisPoints = basisPointsDecimal.toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP).toNumber();
     if (!Number.isInteger(basisPoints) || basisPoints <= 0 || basisPoints > 99999) {
+      logStep("BASIS_POINTS_INVALID", { basisPoints, percent });
       return NextResponse.json({ message: "درصد افزایش باید بیشتر از صفر و حداکثر ۹۹۹٫۹۹ باشد." }, { status: 400 });
     }
+    logStep("VALIDATION_OK", { productCount: productIds.length, field, percent, basisPoints });
 
+    logStep("TRANSACTION_START");
     const result = await prisma.$transaction(async (tx) => {
+      logStep("BUSINESS_LOOKUP_START", { businessId: user.business!.id });
       const business = await tx.business.findUnique({
         where: { id: user.business!.id },
         select: { id: true },
       });
-      if (!business) throw new Error("BUSINESS_NOT_FOUND");
+      if (!business) {
+        logStep("BUSINESS_NOT_FOUND", { businessId: user.business!.id });
+        throw new Error("BUSINESS_NOT_FOUND");
+      }
+      logStep("BUSINESS_OK", { businessId: business.id });
+
+      logStep("PRODUCT_LOOKUP_START", { productIds: [...new Set(productIds)] });
       const products = await tx.product.findMany({
         where: { id: { in: [...new Set(productIds)] }, businessId: user.business!.id, isActive: true },
         select: { id: true, name: true, purchasePrice: true, salePrice: true },
       });
-      if (products.length !== new Set(productIds).size) throw new Error("PRODUCT_NOT_FOUND");
+      if (products.length !== new Set(productIds).size) {
+        logStep("PRODUCT_NOT_FOUND", { requested: productIds.length, found: products.length });
+        throw new Error("PRODUCT_NOT_FOUND");
+      }
+      logStep("PRODUCT_LOOKUP_OK", { count: products.length });
 
       const updated = [];
       for (const product of products) {
+        logStep("PRICE_UPDATE_START", { productId: product.id, field });
         const oldPrice = field === "PURCHASE" ? product.purchasePrice : product.salePrice;
         const newPrice = (oldPrice * BigInt(10000 + basisPoints) + 5000n) / 10000n;
-        if (newPrice > 9_223_372_036_854_775_807n) throw new Error("PRICE_OVERFLOW");
+        if (newPrice > 9_223_372_036_854_775_807n) {
+          logStep("PRICE_OVERFLOW", { productId: product.id, oldPrice: oldPrice.toString(), newPrice: newPrice.toString() });
+          throw new Error("PRICE_OVERFLOW");
+        }
         const changed = await tx.product.updateMany({
           where: {
             id: product.id,
@@ -52,7 +93,13 @@ export async function PATCH(request: NextRequest) {
           },
           data: field === "PURCHASE" ? { purchasePrice: newPrice } : { salePrice: newPrice },
         });
-        if (changed.count !== 1) throw new Error("PRICE_CONFLICT");
+        if (changed.count !== 1) {
+          logStep("PRICE_CONFLICT", { productId: product.id, changedCount: changed.count });
+          throw new Error("PRICE_CONFLICT");
+        }
+        logStep("PRICE_UPDATE_OK", { productId: product.id, oldPrice: oldPrice.toString(), newPrice: newPrice.toString() });
+
+        logStep("HISTORY_CREATE_START", { productId: product.id });
         await tx.productPriceHistory.create({
           data: {
             businessId: user.business!.id,
@@ -63,6 +110,8 @@ export async function PATCH(request: NextRequest) {
             increaseBasisPoints: basisPoints,
           },
         });
+        logStep("HISTORY_CREATE_OK", { productId: product.id });
+
         updated.push({
           id: product.id,
           name: product.name,
@@ -70,18 +119,14 @@ export async function PATCH(request: NextRequest) {
           newPrice: newPrice.toString(),
         });
       }
+      logStep("TRANSACTION_COMMIT", { updatedCount: updated.length });
       return updated;
     });
 
+    logStep("SUCCESS", { requestId, count: result.length });
     return NextResponse.json({ products: result });
-} catch (error) {
-    console.error("BULK PRICE ERROR:", {
-      name: error instanceof Error ? error.name : "Unknown",
-      message: error instanceof Error ? error.message : error,
-      code: (error as Prisma.PrismaClientKnownRequestError)?.code,
-      meta: (error as Prisma.PrismaClientKnownRequestError)?.meta,
-      stack: error instanceof Error ? error.stack : undefined,
-    });
+  } catch (error) {
+    logError("CATCH", error);
     if (error instanceof Error && error.message === "PRODUCT_NOT_FOUND") {
       return NextResponse.json({ message: "یک یا چند کالا پیدا نشد یا فعال نیست." }, { status: 404 });
     }
@@ -90,6 +135,9 @@ export async function PATCH(request: NextRequest) {
     }
     if (error instanceof Error && error.message === "PRICE_OVERFLOW") {
       return NextResponse.json({ message: "قیمت جدید از محدوده مجاز سامانه بیشتر می‌شود." }, { status: 400 });
+    }
+    if (error instanceof Error && error.message === "BUSINESS_NOT_FOUND") {
+      return NextResponse.json({ message: "کسب‌وکار یافت نشد." }, { status: 404 });
     }
     if (error instanceof Prisma.PrismaClientKnownRequestError) {
       if (error.code === "P40001") {
@@ -101,8 +149,10 @@ export async function PATCH(request: NextRequest) {
       if (error.code === "P2002") {
         return NextResponse.json({ message: "تاریخچه قیمت تکراری است." }, { status: 409 });
       }
+      if (error.code === "P2003") {
+        return NextResponse.json({ message: "ارجاع نامعتبر به کسب‌وکار یا کالا." }, { status: 400 });
+      }
     }
-    console.error("PATCH /api/products/prices/bulk:", error);
     return NextResponse.json({ message: "افزایش گروهی قیمت انجام نشد." }, { status: 500 });
   }
 }
