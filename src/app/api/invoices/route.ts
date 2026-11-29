@@ -710,7 +710,7 @@ export async function POST(request: NextRequest) {
 
       if (data.type === "PURCHASE" || data.issueImmediately) {
         logStep("ISSUE_START", { requestId, invoiceId: created.id, type: data.type });
-        await issueInvoiceInTransaction(tx, businessId, created.id);
+        await issueInvoiceInTransaction(tx, businessId, created.id, requestId);
         logStep("ISSUE_OK", { requestId, invoiceId: created.id });
       }
 

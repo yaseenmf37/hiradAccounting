@@ -14,11 +14,24 @@ type InvoiceItemData = {
   total: bigint;
 };
 
+function logTxStep(
+  requestId: string,
+  invoiceId: string,
+  stage: string,
+  data?: Record<string, unknown>,
+) {
+  console.log(`[ISSUE_INVOICE_TX][${requestId}][${invoiceId}][${stage}]`, JSON.stringify(data ?? {}));
+}
+
 export async function issueInvoiceInTransaction(
   tx: Prisma.TransactionClient,
   businessId: string,
-  invoiceId: string
+  invoiceId: string,
+  requestId: string
 ) {
+  const txStart = Date.now();
+  
+  logTxStep(requestId, invoiceId, "INVOICE_LOOKUP_START", { invoiceId, businessId });
   const invoice = await tx.invoice.findFirst({
     where: { id: invoiceId, businessId },
     select: {
@@ -40,6 +53,11 @@ export async function issueInvoiceInTransaction(
         select: { id: true, method: true, amount: true, status: true, checkClearedAt: true },
       },
     },
+  });
+  logTxStep(requestId, invoiceId, "INVOICE_LOOKUP_OK", { 
+    durationMs: Date.now() - txStart, 
+    invoiceNumber: invoice?.invoiceNumber, 
+    itemCount: invoice?.items?.length ?? 0 
   });
 
   if (!invoice) throw new Error("INVOICE_NOT_FOUND");
@@ -99,13 +117,21 @@ export async function issueInvoiceInTransaction(
     items.forEach((item, index) => purchaseCosts.set(item.id, allocations[index]));
   }
 
-  // Read the complete product snapshot once. Querying each line/group separately keeps
-  // the serializable transaction open unnecessarily long and makes P2028 much more likely.
+  logTxStep(requestId, invoiceId, "PRODUCT_LOOKUP_START", { 
+    productIds: [...groupedItems.keys()],
+    uniqueProductCount: groupedItems.size,
+    totalLines: items.length,
+  });
   const productRows = await tx.product.findMany({
     where: { id: { in: [...groupedItems.keys()] }, businessId, isActive: true },
     select: { id: true, stock: true, averageCost: true, inventoryValue: true },
   });
   const productsById = new Map(productRows.map((product) => [product.id, product]));
+  logTxStep(requestId, invoiceId, "PRODUCT_LOOKUP_OK", { 
+    durationMs: Date.now() - txStart, 
+    foundCount: productsById.size,
+    requestedCount: groupedItems.size,
+  });
   if (productsById.size !== groupedItems.size) throw new Error("PRODUCT_NOT_FOUND");
 
   for (const [productId, group] of groupedItems) {
@@ -203,6 +229,14 @@ export async function issueInvoiceInTransaction(
     if (newInventoryValue > MAX_CURRENCY_RIAL || newInventoryValue < 0n) {
       throw new Error("INVENTORY_VALUE_OVERFLOW");
     }
+
+    logTxStep(requestId, invoiceId, "PRODUCT_UPDATE_START", { 
+      productId, 
+      groupQuantity: group.quantity.toString(),
+      expectedStock: product.stock.toString(),
+      newStock: newStock.toString(),
+    });
+    const updateStart = Date.now();
     const updated = await tx.product.updateMany({
       where: {
         id: productId,
@@ -213,6 +247,11 @@ export async function issueInvoiceInTransaction(
         inventoryValue: product.inventoryValue,
       },
       data: { stock: newStock, averageCost: newAverageCost, inventoryValue: newInventoryValue },
+    });
+    logTxStep(requestId, invoiceId, "PRODUCT_UPDATE_OK", { 
+      productId, 
+      durationMs: Date.now() - updateStart,
+      count: updated.count,
     });
     if (updated.count !== 1) {
       const current = await tx.product.findUnique({
@@ -255,6 +294,8 @@ export async function issueInvoiceInTransaction(
     }
 
     if (group.quantity.greaterThan(0)) {
+      logTxStep(requestId, invoiceId, "MOVEMENT_CREATE_START", { productId });
+      const movementStart = Date.now();
       const movement = await tx.inventoryMovement.create({
         data: {
           businessId,
@@ -267,19 +308,38 @@ export async function issueInvoiceInTransaction(
           description: `صدور فاکتور ${invoice.invoiceNumber}`,
         },
       });
+      logTxStep(requestId, invoiceId, "MOVEMENT_CREATE_OK", { 
+        productId, 
+        durationMs: Date.now() - movementStart,
+        movementId: movement.id,
+      });
       if (invoice.type === "PURCHASE") {
+        logTxStep(requestId, invoiceId, "RECONCILE_BACKORDERS_START", { productId, movementId: movement.id });
+        const reconcileStart = Date.now();
         await reconcileNegativeStockBackorders(tx, movement);
+        logTxStep(requestId, invoiceId, "RECONCILE_BACKORDERS_OK", { 
+          productId, 
+          durationMs: Date.now() - reconcileStart,
+        });
       }
     }
   }
 
+  logTxStep(requestId, invoiceId, "INVOICE_STATUS_UPDATE_START", { invoiceId: invoice.id });
+  const statusStart = Date.now();
   const issuedAt = new Date();
   const issued = await tx.invoice.updateMany({
     where: { id: invoice.id, businessId, status: "DRAFT" },
     data: { status: "ISSUED", issuedAt, costingRecordedAt: null },
   });
+  logTxStep(requestId, invoiceId, "INVOICE_STATUS_UPDATE_OK", { 
+    durationMs: Date.now() - statusStart,
+    count: issued.count,
+  });
   if (issued.count !== 1) throw new Error("INVOICE_ALREADY_ISSUED");
 
+  logTxStep(requestId, invoiceId, "PAYMENT_BATCH_ID_UPDATE_START");
+  const batchStart = Date.now();
   await tx.payment.updateMany({
     where: {
       invoiceId: invoice.id,
@@ -289,12 +349,19 @@ export async function issueInvoiceInTransaction(
     },
     data: { allocationBatchId: crypto.randomUUID() },
   });
+  logTxStep(requestId, invoiceId, "PAYMENT_BATCH_ID_UPDATE_OK", { durationMs: Date.now() - batchStart });
+
+  logTxStep(requestId, invoiceId, "PAYMENT_STATUS_UPDATE_START");
+  const paymentStart = Date.now();
   await tx.payment.updateMany({
     where: { invoiceId: invoice.id, businessId, status: "PENDING" },
     data: { status: "CONFIRMED" },
   });
+  logTxStep(requestId, invoiceId, "PAYMENT_STATUS_UPDATE_OK", { durationMs: Date.now() - paymentStart });
 
   if (invoice.type === "SALE") {
+    logTxStep(requestId, invoiceId, "COSTING_CHECK_START");
+    const costingStart = Date.now();
     const issuedItems = await tx.invoiceItem.findMany({
       where: { invoiceId: invoice.id },
       select: { quantity: true, costedQuantity: true },
@@ -305,10 +372,28 @@ export async function issueInvoiceInTransaction(
         data: { costingRecordedAt: issuedAt },
       });
     }
+    logTxStep(requestId, invoiceId, "COSTING_CHECK_OK", { 
+      durationMs: Date.now() - costingStart,
+      itemCount: issuedItems.length,
+      fullyCosted: issuedItems.every((item) => item.costedQuantity.greaterThanOrEqualTo(item.quantity)),
+    });
   }
 
-  return tx.invoice.findUnique({
+  logTxStep(requestId, invoiceId, "FINAL_INVOICE_LOOKUP_START");
+  const finalStart = Date.now();
+  const result = await tx.invoice.findUnique({
     where: { id: invoice.id },
     select: { id: true, invoiceNumber: true, type: true, status: true, issuedAt: true, total: true },
   });
+  logTxStep(requestId, invoiceId, "FINAL_INVOICE_LOOKUP_OK", { 
+    durationMs: Date.now() - finalStart,
+    totalDurationMs: Date.now() - txStart,
+  });
+
+  logTxStep(requestId, invoiceId, "TX_COMPLETE", { 
+    totalDurationMs: Date.now() - txStart,
+    invoiceNumber: result?.invoiceNumber,
+    status: result?.status,
+  });
+  return result;
 }

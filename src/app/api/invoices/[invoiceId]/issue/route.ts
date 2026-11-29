@@ -72,7 +72,7 @@ export async function POST(_request: NextRequest, context: RouteContext) {
     const result = await prisma.$transaction(
       async (tx) => {
         logStep("ISSUE_TRANSACTION_START", { requestId, businessId, invoiceId });
-        const issueResult = await issueInvoiceInTransaction(tx, business.id, invoiceId!);
+        const issueResult = await issueInvoiceInTransaction(tx, business.id, invoiceId!, requestId);
         logStep("ISSUE_TRANSACTION_OK", { requestId, businessId, invoiceId });
         return issueResult;
       },
