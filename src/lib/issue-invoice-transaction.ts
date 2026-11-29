@@ -330,13 +330,18 @@ export async function issueInvoiceInTransaction(
         .join(" ");
       const ids = invoiceItemCostUpdates.map(u => `'${u.id}'`).join(", ");
       
-      await tx.$executeRawUnsafe(`
+      const updateResult = await tx.$executeRawUnsafe(`
         UPDATE "InvoiceItem"
         SET 
           "costOfGoodsSold" = CASE "id" ${caseCostOfGoodsSold} END,
           "costedQuantity" = CASE "id" ${caseCostedQuantity} END
         WHERE "id" IN (${ids})
       `);
+      
+      // Verify all rows were updated
+      if (Number(updateResult) !== invoiceItemCostUpdates.length) {
+        throw new Error("INVOICEITEM_COST_UPDATE_COUNT_MISMATCH");
+      }
       
       logTxStep(requestId, invoiceId, "INVOICEITEM_COST_UPDATE_OK", { 
         durationMs: Date.now() - updateStart,
@@ -439,32 +444,36 @@ export async function issueInvoiceInTransaction(
       // For PURCHASE, we need to reconcile backorders - fetch created movements to get IDs
       if (invoice.type === "PURCHASE" && purchaseReconcileData.length > 0) {
         // Fetch the created movements to get their IDs for reconciliation
-        const createdMovementRecords = await tx.inventoryMovement.findMany({
-          where: {
-            invoiceId: invoice.id,
-            productId: { in: purchaseReconcileData.map(d => d.productId) },
-            type: "PURCHASE",
-          },
-          select: { id: true, productId: true },
-        });
-        
-        const movementIdByProduct = new Map(createdMovementRecords.map(m => [m.productId, m.id]));
-        
+        // Match by exact invoiceId, productId, type, quantity, totalCost to avoid picking up old movements
         for (const rec of purchaseReconcileData) {
-          const movementId = movementIdByProduct.get(rec.productId);
-          if (movementId) {
+          const movementData = inventoryMovements.find(m => m.productId === rec.productId);
+          if (!movementData) continue;
+          
+          const createdMovement = await tx.inventoryMovement.findFirst({
+            where: {
+              invoiceId: invoice.id,
+              productId: rec.productId,
+              type: "PURCHASE",
+              quantity: movementData.quantity,
+              totalCost: movementData.totalCost,
+            },
+            orderBy: { createdAt: "desc" },
+            select: { id: true },
+          });
+          
+          if (createdMovement) {
             logTxStep(requestId, invoiceId, "RECONCILE_BACKORDERS_START", { 
               productId: rec.productId, 
-              movementId,
+              movementId: createdMovement.id,
               elapsedMs: Date.now() - txStart 
             });
             const reconcileStart = Date.now();
             await reconcileNegativeStockBackorders(tx, {
-              id: movementId,
+              id: createdMovement.id,
               businessId,
               productId: rec.productId,
-              quantity: inventoryMovements.find(m => m.productId === rec.productId)?.quantity ?? new Prisma.Decimal(0),
-              totalCost: inventoryMovements.find(m => m.productId === rec.productId)?.totalCost ?? 0n,
+              quantity: movementData.quantity,
+              totalCost: movementData.totalCost,
               type: "PURCHASE",
             });
             logTxStep(requestId, invoiceId, "RECONCILE_BACKORDERS_OK", { 
