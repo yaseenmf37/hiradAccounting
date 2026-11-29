@@ -214,7 +214,45 @@ export async function issueInvoiceInTransaction(
       },
       data: { stock: newStock, averageCost: newAverageCost, inventoryValue: newInventoryValue },
     });
-    if (updated.count !== 1) throw new Error("STOCK_CONFLICT");
+    if (updated.count !== 1) {
+      const current = await tx.product.findUnique({
+        where: { id: productId },
+        select: { stock: true, averageCost: true, inventoryValue: true, isActive: true },
+      });
+      const expected = {
+        stock: product.stock.toString(),
+        averageCost: product.averageCost.toString(),
+        inventoryValue: product.inventoryValue.toString(),
+      };
+      const actual = current
+        ? {
+            stock: current.stock.toString(),
+            averageCost: current.averageCost.toString(),
+            inventoryValue: current.inventoryValue.toString(),
+            isActive: current.isActive,
+          }
+        : { reason: "product_not_found" };
+      const diff = {
+        stock: expected.stock !== actual.stock,
+        averageCost: expected.averageCost !== actual.averageCost,
+        inventoryValue: expected.inventoryValue !== actual.inventoryValue,
+      };
+      console.error("[STOCK_CONFLICT][DIAG]", JSON.stringify({
+        invoiceId: invoice.id,
+        invoiceNumber: invoice.invoiceNumber,
+        productId,
+        businessId,
+        expected,
+        actual,
+        diff,
+        newValues: {
+          stock: newStock.toString(),
+          averageCost: newAverageCost.toString(),
+          inventoryValue: newInventoryValue.toString(),
+        },
+      }));
+      throw new Error("STOCK_CONFLICT");
+    }
 
     if (group.quantity.greaterThan(0)) {
       const movement = await tx.inventoryMovement.create({
