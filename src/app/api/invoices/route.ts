@@ -1,4 +1,3 @@
-
 import { NextRequest, NextResponse } from "next/server";
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
@@ -142,6 +141,30 @@ function serializeInvoice(invoice: {
       costOfGoodsSold: item.costOfGoodsSold.toString(),
     })),
   };
+}
+
+function logStep(stage: string, data?: Record<string, unknown>) {
+  console.log(`[CREATE_INVOICE][${stage}]`, JSON.stringify(data ?? {}));
+}
+
+function logError(stage: string, error: unknown, context?: Record<string, unknown>) {
+  const err = error as Error & { code?: string; meta?: Record<string, unknown> };
+  console.error(`[CREATE_INVOICE][${stage}][ERROR]`, JSON.stringify({
+    ...context,
+    name: err?.name ?? "Unknown",
+    message: err?.message ?? String(error),
+    code: err?.code ?? undefined,
+    meta: err?.meta ?? undefined,
+    stack: err?.stack ?? undefined,
+  }));
+}
+
+function safeLogStock(stage: string, productId: string, expected: Prisma.Decimal, actual: Prisma.Decimal) {
+  console.log(`[CREATE_INVOICE][${stage}]`, JSON.stringify({
+    productId,
+    expectedStock: expected.toString(),
+    actualStock: actual.toString(),
+  }));
 }
 
 
@@ -378,16 +401,25 @@ export async function POST(request: NextRequest) {
   let requestBusinessId: string | null = null;
   let idempotencyKey: string | null = null;
   let idempotencyRequestHash: string | null = null;
+  const requestId = crypto.randomUUID().slice(0, 8);
   try {
+    logStep("START", { requestId });
     const user = await getCurrentUser();
     const auth = authorize(user);
 
-    if ("error" in auth) return auth.error;
+    if ("error" in auth) {
+      logStep("AUTH_FAILED", { requestId, hasUser: !!user });
+      return auth.error;
+    }
+
+    requestBusinessId = auth.businessId;
+    logStep("AUTH_OK", { requestId, businessId: auth.businessId });
 
     const body = await request.json();
     const validation = invoiceSchema.safeParse(body);
 
     if (!validation.success) {
+      logStep("VALIDATION_FAILED", { requestId, errors: validation.error.flatten() });
       return NextResponse.json(
         {
           message: "اطلاعات فاکتور معتبر نیست.",
@@ -396,9 +428,9 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
+    logStep("VALIDATION_OK", { requestId });
 
     const data = validation.data;
-    requestBusinessId = auth.businessId;
     idempotencyKey = request.headers.get("Idempotency-Key")?.trim() || null;
     if (idempotencyKey && (idempotencyKey.length < 16 || idempotencyKey.length > 128)) {
       return NextResponse.json(
@@ -429,6 +461,7 @@ export async function POST(request: NextRequest) {
             { status: 409 }
           );
         }
+        logStep("IDEMPOTENCY_RETURN_EXISTING", { requestId, invoiceId: existing.id });
         return NextResponse.json(
           {
             message: "این فاکتور قبلاً ثبت شده است.",
@@ -449,20 +482,24 @@ export async function POST(request: NextRequest) {
     const businessId = auth.businessId;
     requestBusinessId = businessId;
 
+    logStep("BUSINESS_LOOKUP_START", { requestId, businessId });
     const business = await prisma.business.findUnique({
       where: { id: businessId },
       select: { currencyUnit: true },
     });
 
     if (!business) {
+      logStep("BUSINESS_NOT_FOUND", { requestId, businessId });
       return NextResponse.json(
         { message: "کسب‌وکار پیدا نشد." },
         { status: 404 }
       );
     }
+    logStep("BUSINESS_OK", { requestId, businessId });
 
     const productIds = [...new Set(data.items.map((item) => item.productId))];
 
+    logStep("PRODUCT_LOOKUP_START", { requestId, businessId, productCount: productIds.length });
     const products = await prisma.product.findMany({
       where: {
         id: { in: productIds },
@@ -473,13 +510,16 @@ export async function POST(request: NextRequest) {
     });
 
     if (products.length !== productIds.length) {
+      logStep("PRODUCT_NOT_FOUND", { requestId, businessId, requested: productIds.length, found: products.length });
       return NextResponse.json(
         { message: "یک یا چند کالا معتبر نیستند یا متعلق به این کسب‌وکار نیستند." },
         { status: 400 }
       );
     }
+    logStep("PRODUCT_LOOKUP_OK", { requestId, count: products.length });
 
     if (data.contactId) {
+      logStep("CONTACT_LOOKUP_START", { requestId, contactId: data.contactId });
       const contact = await prisma.contact.findFirst({
         where: {
           id: data.contactId,
@@ -493,11 +533,13 @@ export async function POST(request: NextRequest) {
       });
 
       if (!contact) {
+        logStep("CONTACT_NOT_FOUND", { requestId, contactId: data.contactId });
         return NextResponse.json(
           { message: "طرف حساب انتخاب‌شده معتبر نیست." },
           { status: 400 }
         );
       }
+      logStep("CONTACT_OK", { requestId, contactId: data.contactId });
     }
     const extraCosts = currencyInputToRial(data.extraCosts, business.currencyUnit);
     const discountPercent = data.discountPercent === undefined || data.discountPercent === null
@@ -535,7 +577,7 @@ export async function POST(request: NextRequest) {
     if (data.type === "PURCHASE" && items.some((item) => item.unitPrice <= 0n)) {
       return NextResponse.json(
         { message: "قیمت واحد هر کالا در فاکتور خرید باید بیشتر از صفر باشد." },
-        { status: 400 },
+        { status: 400 }
       );
     }
 
@@ -546,7 +588,7 @@ export async function POST(request: NextRequest) {
     if (subtotal > MAX_CURRENCY_RIAL || subtotal + extraCosts > MAX_CURRENCY_RIAL) {
       return NextResponse.json(
         { message: "مبلغ فاکتور از محدوده مجاز سامانه بیشتر است." },
-        { status: 400 },
+        { status: 400 }
       );
     }
 
@@ -573,7 +615,7 @@ export async function POST(request: NextRequest) {
     if (paymentTotal > total) {
       return NextResponse.json(
         { message: "مجموع پرداخت‌های واقعی نمی‌تواند از مبلغ فاکتور بیشتر باشد." },
-        { status: 400 },
+        { status: 400 }
       );
     }
     const ledgerAmount = total - paymentTotal;
@@ -585,7 +627,10 @@ export async function POST(request: NextRequest) {
       : data.contactSnapshot;
 
     const allocationBatchId = crypto.randomUUID();
+    logStep("TRANSACTION_START", { requestId, businessId, type: data.type, issueImmediately: data.issueImmediately, itemCount: items.length, paymentCount: data.payments.length });
+
     const invoice = await prisma.$transaction(async (tx) => {
+      logStep("SEQUENCE_START", { requestId, businessId });
       const sequence = await tx.$queryRaw<{ invoiceNumber: bigint }[]>`
         UPDATE "Business"
         SET "nextInvoiceNumber" = "nextInvoiceNumber" + 1
@@ -593,8 +638,14 @@ export async function POST(request: NextRequest) {
           AND "nextInvoiceNumber" < ${MAX_CURRENCY_RIAL}
         RETURNING "nextInvoiceNumber" - 1 AS "invoiceNumber"
       `;
-      if (!sequence[0]) throw new Error("INVOICE_NUMBER_OVERFLOW");
+      if (!sequence[0]) {
+        logStep("SEQUENCE_OVERFLOW", { requestId, businessId });
+        throw new Error("INVOICE_NUMBER_OVERFLOW");
+      }
       const invoiceNumber = String(sequence[0].invoiceNumber);
+      logStep("SEQUENCE_OK", { requestId, invoiceNumber });
+
+      logStep("INVOICE_CREATE_START", { requestId, businessId, invoiceNumber });
       const created = await tx.invoice.create({
         data: {
         businessId,
@@ -655,11 +706,15 @@ export async function POST(request: NextRequest) {
           },
         },
       });
+      logStep("INVOICE_CREATE_OK", { requestId, invoiceId: created.id, invoiceNumber });
 
       if (data.type === "PURCHASE" || data.issueImmediately) {
+        logStep("ISSUE_START", { requestId, invoiceId: created.id, type: data.type });
         await issueInvoiceInTransaction(tx, businessId, created.id);
+        logStep("ISSUE_OK", { requestId, invoiceId: created.id });
       }
 
+      logStep("FINAL_FETCH_START", { requestId, invoiceId: created.id });
       return tx.invoice.findFirstOrThrow({
         where: { id: created.id, businessId },
         include: {
@@ -673,6 +728,7 @@ export async function POST(request: NextRequest) {
       timeout: 20000,
     });
 
+    logStep("TRANSACTION_COMMIT_OK", { requestId, invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber });
     return NextResponse.json(
       {
         message: data.type === "PURCHASE"
@@ -685,13 +741,19 @@ export async function POST(request: NextRequest) {
       { status: 201 }
     );
   } catch (error) {
+    logError("CATCH", error, { requestId, businessId: requestBusinessId });
+
+    // Domain errors from issue-invoice-transaction
     if (error instanceof Error) {
       const issuanceErrors: Record<string, { message: string; status: number }> = {
+        INVOICE_NOT_FOUND: { message: "فاکتور پیدا نشد.", status: 404 },
+        INVOICE_NOT_DRAFT: { message: "این فاکتور قبلاً صادر یا لغو شده است.", status: 409 },
         INVOICE_EMPTY: { message: "فاکتور هیچ کالایی ندارد.", status: 400 },
         INVOICE_ITEM_PRICE_REQUIRED: {
           message: "برای صدور فاکتور، قیمت واحد همه کالاها باید بیشتر از صفر باشد.",
           status: 400,
         },
+        INVOICE_ALREADY_ISSUED: { message: "این فاکتور هم‌زمان توسط درخواست دیگری صادر شده است.", status: 409 },
         PRODUCT_NOT_FOUND: {
           message: "یک یا چند کالا دیگر معتبر یا فعال نیستند.",
           status: 400,
@@ -731,15 +793,19 @@ export async function POST(request: NextRequest) {
       };
       const known = issuanceErrors[error.message];
       if (known) {
+        logStep("DOMAIN_ERROR_MAPPED", { requestId, error: error.message, status: known.status });
         return NextResponse.json({ message: known.message }, { status: known.status });
       }
     }
+
+    // Idempotency race handling
     if (
       idempotencyKey &&
       requestBusinessId &&
       error instanceof Prisma.PrismaClientKnownRequestError &&
       (error.code === "P2002" || error.code === "P2034")
     ) {
+      logStep("IDEMPOTENCY_RACE", { requestId, code: error.code, businessId: requestBusinessId });
       const existing = await prisma.invoice.findUnique({
         where: {
           businessId_idempotencyKey: {
@@ -753,6 +819,7 @@ export async function POST(request: NextRequest) {
         },
       });
       if (existing && existing.idempotencyRequestHash === idempotencyRequestHash) {
+        logStep("IDEMPOTENCY_RETURN_EXISTING_AFTER_RACE", { requestId, invoiceId: existing.id });
         return NextResponse.json(
           {
             message: "این فاکتور قبلاً ثبت شده است.",
@@ -774,6 +841,8 @@ export async function POST(request: NextRequest) {
         );
       }
     }
+
+    // Validation errors thrown during item processing
     if (error instanceof Error && error.message === "INVALID_QUANTITY") {
       return NextResponse.json(
         { message: "تعداد کالا باید بیشتر از صفر باشد." },
@@ -789,29 +858,62 @@ export async function POST(request: NextRequest) {
     if (error instanceof Error && error.message === "AMOUNT_OVERFLOW") {
       return NextResponse.json(
         { message: "مبلغ یکی از اقلام از محدوده مجاز سامانه بیشتر است." },
-        { status: 400 },
+        { status: 400 }
       );
     }
     if (error instanceof Error && error.message === "INVOICE_NUMBER_OVERFLOW") {
       return NextResponse.json(
         { message: "ظرفیت شماره‌گذاری فاکتور کسب‌وکار به پایان رسیده است." },
-        { status: 409 },
+        { status: 409 }
       );
     }
     if (error instanceof Error && error.message === "INVENTORY_VALUE_OVERFLOW") {
       return NextResponse.json(
         { message: "ارزش موجودی از محدوده مجاز سامانه بیشتر است." },
-        { status: 400 },
-      );
-    }
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") {
-      return NextResponse.json(
-        { message: "تداخل هم‌زمان در شماره‌گذاری فاکتور یا موجودی رخ داد؛ دوباره تلاش کنید." },
-        { status: 409 },
+        { status: 400 }
       );
     }
 
-    console.error("Create invoice error:", error);
+    // Prisma error codes
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      logStep("PRISMA_ERROR", { requestId, code: error.code, message: error.message });
+      if (error.code === "P40001") {
+        return NextResponse.json(
+          { message: "عملیات به‌هم‌ریختگی هم‌زمانی داشت. دوباره تلاش کنید." },
+          { status: 409 }
+        );
+      }
+      if (error.code === "P2034") {
+        return NextResponse.json(
+          { message: "تداخل هم‌زمان در شماره‌گذاری فاکتور یا موجودی رخ داد؛ دوباره تلاش کنید." },
+          { status: 409 }
+        );
+      }
+      if (error.code === "P2002") {
+        return NextResponse.json(
+          { message: "مورد تکراری یافت شد (شماره فاکتور یا کلید ایدئمپوتنسی)." },
+          { status: 409 }
+        );
+      }
+      if (error.code === "P2003") {
+        return NextResponse.json(
+          { message: "ارجاع نامعتبر به کسب‌وکار، کالا یا طرف حساب." },
+          { status: 400 }
+        );
+      }
+      if (error.code === "P2025") {
+        return NextResponse.json(
+          { message: "فاکتور ایجاد شده اما قابل بازیابی نیست." },
+          { status: 409 }
+        );
+      }
+      if (error.code === "P2028") {
+        return NextResponse.json(
+          { message: "تراکنش دیتابیس منقضی شد (timeout). دوباره تلاش کنید." },
+          { status: 409 }
+        );
+      }
+    }
 
     return NextResponse.json(
       { message: "خطا در ایجاد پیش‌نویس فاکتور." },
