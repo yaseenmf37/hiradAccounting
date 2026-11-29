@@ -78,6 +78,7 @@ export async function PATCH(request: NextRequest) {
       logStep("PRODUCT_LOOKUP_OK", { count: products.length });
 
       const updated = [];
+      const historyRecords = [];
       for (const product of products) {
         logStep("PRICE_UPDATE_START", { productId: product.id, field });
         const oldPrice = field === "PURCHASE" ? product.purchasePrice : product.salePrice;
@@ -90,6 +91,7 @@ export async function PATCH(request: NextRequest) {
           where: {
             id: product.id,
             businessId: user.business!.id,
+            ...(field === "PURCHASE" ? { purchasePrice: oldPrice } : { salePrice: oldPrice }),
           },
           data: field === "PURCHASE" ? { purchasePrice: newPrice } : { salePrice: newPrice },
         });
@@ -99,18 +101,14 @@ export async function PATCH(request: NextRequest) {
         }
         logStep("PRICE_UPDATE_OK", { productId: product.id, oldPrice: oldPrice.toString(), newPrice: newPrice.toString() });
 
-        logStep("HISTORY_CREATE_START", { productId: product.id });
-        await tx.productPriceHistory.create({
-          data: {
-            businessId: user.business!.id,
-            productId: product.id,
-            field,
-            oldPrice,
-            newPrice,
-            increaseBasisPoints: basisPoints,
-          },
+        historyRecords.push({
+          businessId: user.business!.id,
+          productId: product.id,
+          field,
+          oldPrice,
+          newPrice,
+          increaseBasisPoints: basisPoints,
         });
-        logStep("HISTORY_CREATE_OK", { productId: product.id });
 
         updated.push({
           id: product.id,
@@ -119,8 +117,19 @@ export async function PATCH(request: NextRequest) {
           newPrice: newPrice.toString(),
         });
       }
+
+      logStep("HISTORY_CREATE_START", { count: historyRecords.length });
+      await tx.productPriceHistory.createMany({
+        data: historyRecords,
+        skipDuplicates: false,
+      });
+      logStep("HISTORY_CREATE_OK", { count: historyRecords.length });
+
       logStep("TRANSACTION_COMMIT", { updatedCount: updated.length });
       return updated;
+    }, {
+      maxWait: 10000,
+      timeout: 30000,
     });
 
     logStep("SUCCESS", { requestId, count: result.length });
