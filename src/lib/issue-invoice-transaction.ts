@@ -160,11 +160,9 @@ export async function issueInvoiceInTransaction(
 
   for (const [productId, group] of groupedItems) {
     lastStage = `PRODUCT_ITERATION_START:${productId}`;
-    const iterStartPid = await getBackendPid(tx);
     logTxStep(requestId, invoiceId, "PRODUCT_ITERATION_START", { 
       productId, 
       elapsedMs: Date.now() - txStart,
-      backendPid: iterStartPid,
     });
     
     const product = productsById.get(productId);
@@ -231,12 +229,6 @@ export async function issueInvoiceInTransaction(
           },
         });
       }
-      const afterItemUpdatePid = await getBackendPid(tx);
-      logTxStep(requestId, invoiceId, "AFTER_INVOICEITEM_UPDATE", {
-        productId,
-        elapsedMs: Date.now() - txStart,
-        backendPid: afterItemUpdatePid,
-      });
 
       if (group.quantity.greaterThan(available)) {
         let remainingAvailable = available;
@@ -351,13 +343,11 @@ export async function issueInvoiceInTransaction(
           description: `صدور فاکتور ${invoice.invoiceNumber}`,
         },
       });
-      const afterMovementPid = await getBackendPid(tx);
       logTxStep(requestId, invoiceId, "MOVEMENT_CREATE_OK", { 
         productId, 
         durationMs: Date.now() - movementStart,
         elapsedMs: Date.now() - txStart,
         movementId: movement.id,
-        backendPid: afterMovementPid,
       });
       lastStage = `MOVEMENT_CREATE_OK:${productId}`;
       if (invoice.type === "PURCHASE") {
