@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { unstable_rethrow } from "next/navigation";
 import { getCurrentUser } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import {
+  gregorianToJalali,
+  jalaliMonthEnd,
+  jalaliMonthStart,
+} from "@/lib/jalali";
 
 function getMonthStart(date: Date, offset = 0) {
   return new Date(
@@ -38,8 +43,68 @@ export async function GET(request: NextRequest) {
     const fromParam = url.searchParams.get("from");
     const toParam = url.searchParams.get("to");
 
-    const from = fromParam ? new Date(fromParam) : getMonthStart(now);
-    const to = toParam ? new Date(toParam) : now;
+    const nowJalali = gregorianToJalali(
+      now.getUTCFullYear(),
+      now.getUTCMonth() + 1,
+      now.getUTCDate()
+    );
+
+    let from: Date;
+    let to: Date;
+
+    if (!fromParam && !toParam) {
+      // Default: current Jalali month — from 1st to now
+      const fromGregorian = jalaliMonthStart(nowJalali.jy, nowJalali.jm);
+      from = new Date(
+        Date.UTC(fromGregorian.year, fromGregorian.month - 1, fromGregorian.day)
+      );
+      to = now;
+    } else if (fromParam && !toParam) {
+      // Only from provided — treat as start of a Persian month
+      const fromDate = new Date(fromParam);
+      const fromJalali = gregorianToJalali(
+        fromDate.getUTCFullYear(),
+        fromDate.getUTCMonth() + 1,
+        fromDate.getUTCDate()
+      );
+      const isCurrentMonth =
+        fromJalali.jy === nowJalali.jy && fromJalali.jm === nowJalali.jm;
+      const fromGregorian = jalaliMonthStart(fromJalali.jy, fromJalali.jm);
+      from = new Date(
+        Date.UTC(fromGregorian.year, fromGregorian.month - 1, fromGregorian.day)
+      );
+      if (isCurrentMonth) {
+        to = now;
+      } else {
+        const toGregorian = jalaliMonthEnd(fromJalali.jy, fromJalali.jm);
+        to = new Date(
+          Date.UTC(
+            toGregorian.year,
+            toGregorian.month - 1,
+            toGregorian.day,
+            23,
+            59,
+            59,
+            999
+          )
+        );
+      }
+    } else {
+      from = fromParam ? new Date(fromParam) : getMonthStart(now);
+      to = toParam
+        ? new Date(toParam)
+        : new Date(
+            Date.UTC(
+              now.getUTCFullYear(),
+              now.getUTCMonth() + 1,
+              0,
+              23,
+              59,
+              59,
+              999
+            )
+          );
+    }
 
     if (
       Number.isNaN(from.getTime()) ||
@@ -585,6 +650,15 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    const currencyUnit = business.currencyUnit;
+    const toDisplayUnit = (amountInRial: bigint): bigint => {
+      return currencyUnit === "TOMAN" ? amountInRial / BigInt(10) : amountInRial;
+    };
+
+    const serializeMonetary = (value: bigint | null | undefined): string => {
+      return toDisplayUnit(value ?? BigInt(0)).toString();
+    };
+
     const total = (field: keyof (typeof monthlyRows)[number]) =>
       monthlyRows.reduce((sum, row) => sum + BigInt(row[field]), 0n);
     const sales = {
@@ -639,30 +713,30 @@ export async function GET(request: NextRequest) {
       .reduce((sum, monthProfit) => sum + monthProfit, 0n);
 
     const monthlyPerformance = monthlyRows.map((row) => {
-      const monthCostOfGoodsSold = BigInt(row.recognizedCostOfGoodsSold);
+      const monthCostOfGoodsSold = toDisplayUnit(BigInt(row.recognizedCostOfGoodsSold));
       const monthGrossProfit = knownProductProfitByMonth.get(row.month) ?? 0n;
 
       return {
         month: row.month,
-        sales: serializeAmount(BigInt(row.sales)),
-        purchases: serializeAmount(BigInt(row.purchases)),
-        salesPurchaseDifference: serializeAmount(BigInt(row.sales) - BigInt(row.purchases)),
-        receipts: serializeAmount(BigInt(row.receipts)),
-        cashReceipts: serializeAmount(BigInt(row.cashReceipts)),
-        posReceipts: serializeAmount(BigInt(row.posReceipts)),
-        passedChecks: serializeAmount(BigInt(row.passedChecks)),
-        unpassedChecks: serializeAmount(BigInt(row.unpassedChecks)),
-        passedPaymentChecks: serializeAmount(BigInt(row.passedPaymentChecks)),
-        unpassedPaymentChecks: serializeAmount(BigInt(row.unpassedPaymentChecks)),
-        ledgerReceipts: serializeAmount(BigInt(row.ledgerReceipts)),
-        ledgerPayments: serializeAmount(BigInt(row.ledgerPayments)),
-        otherReceipts: serializeAmount(BigInt(row.otherReceipts)),
-        otherPayments: serializeAmount(BigInt(row.otherPayments)),
-        expenses: serializeAmount(BigInt(row.expenses)),
+        sales: serializeMonetary(BigInt(row.sales)),
+        purchases: serializeMonetary(BigInt(row.purchases)),
+        salesPurchaseDifference: serializeMonetary(BigInt(row.sales) - BigInt(row.purchases)),
+        receipts: serializeMonetary(BigInt(row.receipts)),
+        cashReceipts: serializeMonetary(BigInt(row.cashReceipts)),
+        posReceipts: serializeMonetary(BigInt(row.posReceipts)),
+        passedChecks: serializeMonetary(BigInt(row.passedChecks)),
+        unpassedChecks: serializeMonetary(BigInt(row.unpassedChecks)),
+        passedPaymentChecks: serializeMonetary(BigInt(row.passedPaymentChecks)),
+        unpassedPaymentChecks: serializeMonetary(BigInt(row.unpassedPaymentChecks)),
+        ledgerReceipts: serializeMonetary(BigInt(row.ledgerReceipts)),
+        ledgerPayments: serializeMonetary(BigInt(row.ledgerPayments)),
+        otherReceipts: serializeMonetary(BigInt(row.otherReceipts)),
+        otherPayments: serializeMonetary(BigInt(row.otherPayments)),
+        expenses: serializeMonetary(BigInt(row.expenses)),
         costOfGoodsSold: serializeAmount(monthCostOfGoodsSold),
-        grossProfit: serializeAmount(monthGrossProfit),
-        netProfit: serializeAmount(monthGrossProfit - BigInt(row.expenses)),
-        uncostedSales: serializeAmount(BigInt(row.uncostedSales)),
+        grossProfit: serializeAmount(toDisplayUnit(monthGrossProfit)),
+        netProfit: serializeAmount(toDisplayUnit(monthGrossProfit - BigInt(row.expenses))),
+        uncostedSales: serializeMonetary(BigInt(row.uncostedSales)),
       };
     });
 
@@ -675,12 +749,12 @@ export async function GET(request: NextRequest) {
       },
       summary: {
         sales: {
-          amount: serializeAmount(sales.amount),
+          amount: serializeMonetary(sales.amount),
           count: sales.count,
         },
 
         purchases: {
-          amount: serializeAmount(purchases.amount),
+          amount: serializeMonetary(purchases.amount),
           count: purchases.count,
         },
         purchaseReturns: {
@@ -688,50 +762,50 @@ export async function GET(request: NextRequest) {
         },
 
         receipts: {
-          amount: serializeAmount(receipts.amount),
+          amount: serializeMonetary(receipts.amount),
           count: receipts.count,
         },
         receiptBreakdown: {
-          cash: serializeAmount(receiptBreakdown.cash),
-          pos: serializeAmount(receiptBreakdown.pos),
-          passedChecks: serializeAmount(receiptBreakdown.passedChecks),
-          unpassedChecks: serializeAmount(receiptBreakdown.unpassedChecks),
-          ledger: serializeAmount(receiptBreakdown.ledger),
-          other: serializeAmount(receiptBreakdown.other),
+          cash: serializeMonetary(receiptBreakdown.cash),
+          pos: serializeMonetary(receiptBreakdown.pos),
+          passedChecks: serializeMonetary(receiptBreakdown.passedChecks),
+          unpassedChecks: serializeMonetary(receiptBreakdown.unpassedChecks),
+          ledger: serializeMonetary(receiptBreakdown.ledger),
+          other: serializeMonetary(receiptBreakdown.other),
         },
         paymentCheckBreakdown: {
-          passed: serializeAmount(paymentCheckBreakdown.passed),
-          unpassed: serializeAmount(paymentCheckBreakdown.unpassed),
+          passed: serializeMonetary(paymentCheckBreakdown.passed),
+          unpassed: serializeMonetary(paymentCheckBreakdown.unpassed),
         },
 
         payments: {
-          amount: serializeAmount(payments.amount),
+          amount: serializeMonetary(payments.amount),
           count: payments.count,
         },
 
         expenses: {
-          amount: serializeAmount(expenses.amount),
+          amount: serializeMonetary(expenses.amount),
           count: expenses.count,
         },
 
         costedSales: {
-          amount: serializeAmount(costedSalesAmount),
+          amount: serializeMonetary(costedSalesAmount),
           count: costedSalesCount,
         },
 
         costOfGoodsSold: {
-          amount: serializeAmount(costOfGoodsSold),
+          amount: serializeAmount(toDisplayUnit(costOfGoodsSold)),
         },
 
         grossProfit: {
-          amount: serializeAmount(grossProfit),
+          amount: serializeAmount(toDisplayUnit(grossProfit)),
         },
         netProfit: {
-          amount: serializeAmount(grossProfit - expenses.amount),
+          amount: serializeAmount(toDisplayUnit(grossProfit - expenses.amount)),
         },
 
         uncostedSales: {
-          amount: serializeAmount(uncostedSales),
+          amount: serializeMonetary(uncostedSales),
           count: uncostedSalesCount,
         },
         partiallyCostedSales: {
@@ -744,7 +818,7 @@ export async function GET(request: NextRequest) {
       },
 
       productPerformance: productRows.map((row) => {
-        const sales = BigInt(row.sales);
+        const sales = toDisplayUnit(BigInt(row.sales));
 
         return {
           month: row.month,
@@ -752,11 +826,11 @@ export async function GET(request: NextRequest) {
           productName: row.productName,
           quantitySold: row.quantitySold,
           sales: serializeAmount(sales),
-          discount: row.discount,
-          returns: row.returns,
-          costOfGoodsSold: row.costOfGoodsSold,
-          grossProfit: row.grossProfit,
-          uncostedSales: row.uncostedSales,
+          discount: row.discount ? toDisplayUnit(BigInt(row.discount)).toString() : row.discount,
+          returns: row.returns ? toDisplayUnit(BigInt(row.returns)).toString() : row.returns,
+          costOfGoodsSold: row.costOfGoodsSold ? toDisplayUnit(BigInt(row.costOfGoodsSold)).toString() : row.costOfGoodsSold,
+          grossProfit: row.grossProfit !== null ? toDisplayUnit(BigInt(row.grossProfit)).toString() : null,
+          uncostedSales: row.uncostedSales ? toDisplayUnit(BigInt(row.uncostedSales)).toString() : row.uncostedSales,
         };
       }),
       monthlyPerformance,

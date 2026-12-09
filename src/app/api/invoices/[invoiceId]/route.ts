@@ -695,22 +695,11 @@ export async function PATCH(
         if (existing.payments.some((payment) => payment.checkClearedAt !== null)) {
           throw new Error("INVOICE_CLEARED_CHECKS_PRESENT");
         }
-        if (existing.payments.length > 0) {
-          const currentBatchId = existing.payments[0].allocationBatchId;
-          if (
-            !existing.paymentPlanRecorded ||
-            !currentBatchId ||
-            existing.payments.some((payment) => payment.allocationBatchId !== currentBatchId)
-          ) {
-            throw new Error("INVOICE_EXTERNAL_PAYMENTS_PRESENT");
-          }
-        }
       }
 
       const replaceIssuedAllocations = async () => {
         if (!editingIssuedInvoice) return null;
         const current = existing.payments;
-        const batchId = current[0]?.allocationBatchId;
         const before = current.map((payment) => ({
           id: payment.id,
           method: payment.method,
@@ -727,14 +716,13 @@ export async function PATCH(
         }));
         const replacementBatchId = crypto.randomUUID();
         const replacementDate = current[0]?.paidAt ?? existing.issuedAt ?? new Date();
-        if (current.length > 0 && batchId) {
+        if (current.length > 0) {
           const cancelled = await tx.payment.updateMany({
             where: {
               id: { in: current.map((payment) => payment.id) },
               businessId,
               invoiceId: existing.id,
               status: "CONFIRMED",
-              allocationBatchId: batchId,
             },
             data: {
               status: "CANCELLED",

@@ -1,7 +1,7 @@
 
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -62,6 +62,7 @@ type Invoice = {
   contactId: string | null;
   contact?: { id: string; name: string } | null;
   contactNameSnapshot?: string | null;
+  balance?: bigint;
 };
 
 type Payment = {
@@ -239,6 +240,26 @@ export default function PaymentsClient({
   const debouncedContactSearch = useDebouncedValue(contactSearch);
   const debouncedInvoiceSearch = useDebouncedValue(invoiceSearch);
   const paging = useCursorPage();
+
+  const invoiceBalances = useMemo(() => {
+    const confirmedByInvoice = new Map<string, bigint>();
+    for (const payment of payments) {
+      if (
+        payment.invoiceId &&
+        payment.status === "CONFIRMED" &&
+        (payment.method !== "CHECK" || payment.checkClearedAt)
+      ) {
+        const prev = confirmedByInvoice.get(payment.invoiceId) ?? 0n;
+        confirmedByInvoice.set(payment.invoiceId, prev + BigInt(payment.amount));
+      }
+    }
+    const map = new Map<string, bigint>();
+    for (const invoice of invoices) {
+      const paid = confirmedByInvoice.get(invoice.id) ?? 0n;
+      map.set(invoice.id, BigInt(invoice.total) - paid);
+    }
+    return map;
+  }, [payments, invoices]);
 
   useEffect(() => {
     if (
@@ -447,6 +468,7 @@ export default function PaymentsClient({
         }
         const invoiceParams = new URLSearchParams({
           status: "ISSUED",
+          settlement: "outstanding",
           limit: "100",
         });
         if (debouncedInvoiceSearch.trim()) {
@@ -606,7 +628,12 @@ export default function PaymentsClient({
     let offlineEnqueued = false;
 
     try {
-      const amount = Number(form.amount);
+      const normalizedAmount = form.amount
+        .replace(/[۰-۹]/g, (d) => "۰۱۲۳۴۵۶۷۸۹".indexOf(d).toString())
+        .replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d).toString())
+        .replace(/[٫،]/g, ".")
+        .replace(/[\s,٬]/g, "");
+      const amount = Number(normalizedAmount);
 
       if (!Number.isSafeInteger(amount) || amount <= 0) {
         throw new Error("مبلغ باید یک عدد صحیح و مثبت باشد.");
@@ -1209,11 +1236,14 @@ export default function PaymentsClient({
                 className={inputClass}
               >
                 <option value="">پرداخت مستقل / بدون فاکتور</option>
-                {availableInvoices.map((invoice) => (
-                  <option key={invoice.id} value={invoice.id}>
-                    {invoice.invoiceNumber} — {invoice.contact?.name || "بدون مخاطب"}
-                  </option>
-                ))}
+                {availableInvoices.map((invoice) => {
+                  const balance = invoiceBalances.get(invoice.id) ?? BigInt(invoice.total);
+                  return (
+                    <option key={invoice.id} value={invoice.id}>
+                      {invoice.invoiceNumber} — {invoice.contact?.name || "بدون مخاطب"} (مانده: {formatAmount(balance, currencyUnit)} {currencyLabel(currencyUnit)})
+                    </option>
+                  );
+                })}
               </select>
             </Field>
 
@@ -1221,7 +1251,12 @@ export default function PaymentsClient({
               <div className="rounded-xl border border-blue-500/20 bg-blue-500/5 p-4">
                 <p className="text-xs text-slate-400">مبلغ کل فاکتور</p>
                 <p className="mt-1 font-bold text-white">
-                  {formatAmount(selectedInvoice.total, currencyUnit)}{" "}
+                  {formatAmount(BigInt(selectedInvoice.total), currencyUnit)}{" "}
+                  {currencyLabel(currencyUnit)}
+                </p>
+                <p className="mt-2 text-xs text-slate-400">مانده قابل پرداخت</p>
+                <p className="mt-1 font-bold text-green-400">
+                  {formatAmount(invoiceBalances.get(selectedInvoice.id) ?? BigInt(selectedInvoice.total), currencyUnit)}{" "}
                   {currencyLabel(currencyUnit)}
                 </p>
                 <p className="mt-2 text-xs text-slate-500">

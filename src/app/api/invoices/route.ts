@@ -250,7 +250,9 @@ export async function GET(request: NextRequest) {
       if (type === "PURCHASE" || type === "SALE") {
         filters.push(Prisma.sql`i."type" = ${type}::"InvoiceType"`);
       }
-      if (status === "DRAFT" || status === "ISSUED" || status === "CANCELLED") {
+      if (settlement !== "all") {
+        filters.push(Prisma.sql`i."status" = 'ISSUED'::"InvoiceStatus"`);
+      } else if (status === "DRAFT" || status === "ISSUED" || status === "CANCELLED") {
         filters.push(Prisma.sql`i."status" = ${status}::"InvoiceStatus"`);
       }
       if (search) {
