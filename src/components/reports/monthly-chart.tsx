@@ -23,6 +23,8 @@ type Props = {
 };
 
 export default function MonthlyChart({ data, unit }: Props) {
+  const currencyLabel = getCurrencyLabel(unit);
+
   return (
     <ResponsiveContainer width="100%" height="100%">
       <AreaChart
@@ -99,7 +101,7 @@ export default function MonthlyChart({ data, unit }: Props) {
             direction: "rtl",
           }}
           formatter={(value) => [
-            `${new Intl.NumberFormat("fa-IR").format(Number(value))} ${getCurrencyLabel(unit)}`,
+            `${new Intl.NumberFormat("fa-IR").format(Number(value))} ${currencyLabel}`,
           ]}
         />
 

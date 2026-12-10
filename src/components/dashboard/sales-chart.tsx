@@ -9,26 +9,29 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { getCurrencyLabel } from "@/lib/currency";
 
 type Props = {
   data: { month: string; sales: number }[];
   currencyUnit: "RIAL" | "TOMAN";
 };
 
-function formatAmount(amount: number, unit: Props["currencyUnit"]) {
-  const roundedAmount = BigInt(Math.round(amount));
-  const displayed =
-    unit === "TOMAN" ? roundedAmount / 10n : roundedAmount;
-
-  return new Intl.NumberFormat("fa-IR").format(displayed);
+function toDisplayNumber(amount: number, unit: Props["currencyUnit"]): number {
+  const value = BigInt(Math.round(amount));
+  return unit === "TOMAN" ? Number(value / 10n) : Number(value);
 }
 
 export default function SalesChart({ data, currencyUnit }: Props) {
-  const currencyLabel = currencyUnit === "TOMAN" ? "تومان" : "ریال";
+  const currencyLabel = getCurrencyLabel(currencyUnit);
+
+  const displayData = data.map((item) => ({
+    month: item.month,
+    sales: toDisplayNumber(item.sales, currencyUnit),
+  }));
 
   return (
     <ResponsiveContainer width="100%" height="100%">
-      <AreaChart data={data}>
+      <AreaChart data={displayData}>
         <defs>
           <linearGradient
             id="salesGradient"
@@ -65,9 +68,7 @@ export default function SalesChart({ data, currencyUnit }: Props) {
             new Intl.NumberFormat("fa-IR", {
               notation: "compact",
               maximumFractionDigits: 1,
-            }).format(
-              currencyUnit === "TOMAN" ? Number(value) / 10 : Number(value)
-            )
+            }).format(value)
           }
         />
 
@@ -79,10 +80,7 @@ export default function SalesChart({ data, currencyUnit }: Props) {
             color: "#fff",
             fontSize: 12,
           }}
-          formatter={(value) => [
-            `${formatAmount(Number(value ?? 0), currencyUnit)} ${currencyLabel}`,
-            "فروش",
-          ]}
+          formatter={(value) => [`${new Intl.NumberFormat("fa-IR").format(Number(value ?? 0))} ${currencyLabel}`, "فروش"]}
         />
 
         <Area

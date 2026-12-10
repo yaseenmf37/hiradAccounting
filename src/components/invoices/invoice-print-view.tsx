@@ -4,11 +4,11 @@ import { formatInvoiceDate } from "@/lib/invoice-dates";
 import {
   allocateInvoiceItemDiscounts,
   calculateSaleNetProfit,
-  formatRialAsToman,
   getPrintEmptyRowCount,
   hasInvoiceDiscount,
   rialAmountToPersianTomanWords,
 } from "@/lib/invoice-presentation";
+import { formatMoney } from "@/lib/currency";
 
 export type InvoicePrintItem = {
   id?: string;
@@ -72,7 +72,7 @@ function parseAmount(value: string | null | undefined) {
 
 function formatAmount(value: string | null | undefined) {
   const amount = parseAmount(value);
-  return amount === null ? "نامشخص" : formatRialAsToman(amount);
+  return amount === null ? "نامشخص" : formatMoney(amount, "TOMAN");
 }
 
 function formatQuantity(value: string | null | undefined) {
@@ -206,7 +206,7 @@ export default function InvoicePrintView({ invoice }: { invoice: InvoicePrintDat
               {hasDiscount && (
                 <td>
                   {discountAllocations
-                    ? formatRialAsToman(discountAllocations[index] ?? 0n)
+                    ? formatMoney(discountAllocations[index] ?? 0n, "TOMAN")
                     : "نامشخص"}
                 </td>
               )}

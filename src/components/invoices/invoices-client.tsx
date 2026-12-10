@@ -348,14 +348,12 @@ const quantityFormat = new Intl.NumberFormat("fa-IR", {
   maximumFractionDigits: 3,
 });
 
+import { formatCurrency, getCurrencyLabel } from "@/lib/currency";
+
 function formatMoney(value: string | number | bigint, unit: CurrencyUnit) {
-  const amount = BigInt(String(value || "0"));
-  if (unit === "RIAL") return `${moneyFormat.format(amount)} ریال`;
-  const absolute = amount < 0n ? -amount : amount;
-  const whole = absolute / 10n;
-  const fraction = absolute % 10n;
-  const formatted = `${amount < 0n ? "−" : ""}${moneyFormat.format(whole)}${fraction ? `٫${moneyFormat.format(fraction)}` : ""}`;
-  return `${formatted} تومان`;
+  const formatted = formatCurrency(BigInt(String(value || "0")), unit);
+  const label = getCurrencyLabel(unit);
+  return `${formatted} ${label}`;
 }
 
 function formatQuantity(value: string | number) {

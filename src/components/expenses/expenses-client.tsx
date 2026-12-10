@@ -78,12 +78,10 @@ function toEnglishDigits(value: string) {
   );
 }
 
-function formatAmount(amount: string, currencyUnit: CurrencyUnit) {
-  const value = BigInt(amount);
-  const displayValue =
-    currencyUnit === "TOMAN" ? value / BigInt(10) : value;
+import { formatCurrency } from "@/lib/currency";
 
-  return new Intl.NumberFormat("fa-IR").format(displayValue);
+function formatAmount(amount: string, currencyUnit: CurrencyUnit) {
+  return formatCurrency(BigInt(amount), currencyUnit);
 }
 
 function formatDate(value: string) {

@@ -651,13 +651,6 @@ export async function GET(request: NextRequest) {
     }
 
     const currencyUnit = business.currencyUnit;
-    const toDisplayUnit = (amountInRial: bigint): bigint => {
-      return currencyUnit === "TOMAN" ? amountInRial / BigInt(10) : amountInRial;
-    };
-
-    const serializeMonetary = (value: bigint | null | undefined): string => {
-      return toDisplayUnit(value ?? BigInt(0)).toString();
-    };
 
     const total = (field: keyof (typeof monthlyRows)[number]) =>
       monthlyRows.reduce((sum, row) => sum + BigInt(row[field]), 0n);
@@ -713,30 +706,30 @@ export async function GET(request: NextRequest) {
       .reduce((sum, monthProfit) => sum + monthProfit, 0n);
 
     const monthlyPerformance = monthlyRows.map((row) => {
-      const monthCostOfGoodsSold = toDisplayUnit(BigInt(row.recognizedCostOfGoodsSold));
+      const monthCostOfGoodsSold = BigInt(row.recognizedCostOfGoodsSold);
       const monthGrossProfit = knownProductProfitByMonth.get(row.month) ?? 0n;
 
       return {
         month: row.month,
-        sales: serializeMonetary(BigInt(row.sales)),
-        purchases: serializeMonetary(BigInt(row.purchases)),
-        salesPurchaseDifference: serializeMonetary(BigInt(row.sales) - BigInt(row.purchases)),
-        receipts: serializeMonetary(BigInt(row.receipts)),
-        cashReceipts: serializeMonetary(BigInt(row.cashReceipts)),
-        posReceipts: serializeMonetary(BigInt(row.posReceipts)),
-        passedChecks: serializeMonetary(BigInt(row.passedChecks)),
-        unpassedChecks: serializeMonetary(BigInt(row.unpassedChecks)),
-        passedPaymentChecks: serializeMonetary(BigInt(row.passedPaymentChecks)),
-        unpassedPaymentChecks: serializeMonetary(BigInt(row.unpassedPaymentChecks)),
-        ledgerReceipts: serializeMonetary(BigInt(row.ledgerReceipts)),
-        ledgerPayments: serializeMonetary(BigInt(row.ledgerPayments)),
-        otherReceipts: serializeMonetary(BigInt(row.otherReceipts)),
-        otherPayments: serializeMonetary(BigInt(row.otherPayments)),
-        expenses: serializeMonetary(BigInt(row.expenses)),
+        sales: serializeAmount(BigInt(row.sales)),
+        purchases: serializeAmount(BigInt(row.purchases)),
+        salesPurchaseDifference: serializeAmount(BigInt(row.sales) - BigInt(row.purchases)),
+        receipts: serializeAmount(BigInt(row.receipts)),
+        cashReceipts: serializeAmount(BigInt(row.cashReceipts)),
+        posReceipts: serializeAmount(BigInt(row.posReceipts)),
+        passedChecks: serializeAmount(BigInt(row.passedChecks)),
+        unpassedChecks: serializeAmount(BigInt(row.unpassedChecks)),
+        passedPaymentChecks: serializeAmount(BigInt(row.passedPaymentChecks)),
+        unpassedPaymentChecks: serializeAmount(BigInt(row.unpassedPaymentChecks)),
+        ledgerReceipts: serializeAmount(BigInt(row.ledgerReceipts)),
+        ledgerPayments: serializeAmount(BigInt(row.ledgerPayments)),
+        otherReceipts: serializeAmount(BigInt(row.otherReceipts)),
+        otherPayments: serializeAmount(BigInt(row.otherPayments)),
+        expenses: serializeAmount(BigInt(row.expenses)),
         costOfGoodsSold: serializeAmount(monthCostOfGoodsSold),
-        grossProfit: serializeAmount(toDisplayUnit(monthGrossProfit)),
-        netProfit: serializeAmount(toDisplayUnit(monthGrossProfit - BigInt(row.expenses))),
-        uncostedSales: serializeMonetary(BigInt(row.uncostedSales)),
+        grossProfit: serializeAmount(monthGrossProfit),
+        netProfit: serializeAmount(monthGrossProfit - BigInt(row.expenses)),
+        uncostedSales: serializeAmount(BigInt(row.uncostedSales)),
       };
     });
 
@@ -749,12 +742,12 @@ export async function GET(request: NextRequest) {
       },
       summary: {
         sales: {
-          amount: serializeMonetary(sales.amount),
+          amount: serializeAmount(sales.amount),
           count: sales.count,
         },
 
         purchases: {
-          amount: serializeMonetary(purchases.amount),
+          amount: serializeAmount(purchases.amount),
           count: purchases.count,
         },
         purchaseReturns: {
@@ -762,50 +755,50 @@ export async function GET(request: NextRequest) {
         },
 
         receipts: {
-          amount: serializeMonetary(receipts.amount),
+          amount: serializeAmount(receipts.amount),
           count: receipts.count,
         },
         receiptBreakdown: {
-          cash: serializeMonetary(receiptBreakdown.cash),
-          pos: serializeMonetary(receiptBreakdown.pos),
-          passedChecks: serializeMonetary(receiptBreakdown.passedChecks),
-          unpassedChecks: serializeMonetary(receiptBreakdown.unpassedChecks),
-          ledger: serializeMonetary(receiptBreakdown.ledger),
-          other: serializeMonetary(receiptBreakdown.other),
+          cash: serializeAmount(receiptBreakdown.cash),
+          pos: serializeAmount(receiptBreakdown.pos),
+          passedChecks: serializeAmount(receiptBreakdown.passedChecks),
+          unpassedChecks: serializeAmount(receiptBreakdown.unpassedChecks),
+          ledger: serializeAmount(receiptBreakdown.ledger),
+          other: serializeAmount(receiptBreakdown.other),
         },
         paymentCheckBreakdown: {
-          passed: serializeMonetary(paymentCheckBreakdown.passed),
-          unpassed: serializeMonetary(paymentCheckBreakdown.unpassed),
+          passed: serializeAmount(paymentCheckBreakdown.passed),
+          unpassed: serializeAmount(paymentCheckBreakdown.unpassed),
         },
 
         payments: {
-          amount: serializeMonetary(payments.amount),
+          amount: serializeAmount(payments.amount),
           count: payments.count,
         },
 
         expenses: {
-          amount: serializeMonetary(expenses.amount),
+          amount: serializeAmount(expenses.amount),
           count: expenses.count,
         },
 
         costedSales: {
-          amount: serializeMonetary(costedSalesAmount),
+          amount: serializeAmount(costedSalesAmount),
           count: costedSalesCount,
         },
 
         costOfGoodsSold: {
-          amount: serializeAmount(toDisplayUnit(costOfGoodsSold)),
+          amount: serializeAmount(costOfGoodsSold),
         },
 
         grossProfit: {
-          amount: serializeAmount(toDisplayUnit(grossProfit)),
+          amount: serializeAmount(grossProfit),
         },
         netProfit: {
-          amount: serializeAmount(toDisplayUnit(grossProfit - expenses.amount)),
+          amount: serializeAmount(grossProfit - expenses.amount),
         },
 
         uncostedSales: {
-          amount: serializeMonetary(uncostedSales),
+          amount: serializeAmount(uncostedSales),
           count: uncostedSalesCount,
         },
         partiallyCostedSales: {
@@ -818,19 +811,17 @@ export async function GET(request: NextRequest) {
       },
 
       productPerformance: productRows.map((row) => {
-        const sales = toDisplayUnit(BigInt(row.sales));
-
         return {
           month: row.month,
           productId: row.productId,
           productName: row.productName,
           quantitySold: row.quantitySold,
-          sales: serializeAmount(sales),
-          discount: row.discount ? toDisplayUnit(BigInt(row.discount)).toString() : row.discount,
-          returns: row.returns ? toDisplayUnit(BigInt(row.returns)).toString() : row.returns,
-          costOfGoodsSold: row.costOfGoodsSold ? toDisplayUnit(BigInt(row.costOfGoodsSold)).toString() : row.costOfGoodsSold,
-          grossProfit: row.grossProfit !== null ? toDisplayUnit(BigInt(row.grossProfit)).toString() : null,
-          uncostedSales: row.uncostedSales ? toDisplayUnit(BigInt(row.uncostedSales)).toString() : row.uncostedSales,
+          sales: serializeAmount(BigInt(row.sales)),
+          discount: row.discount,
+          returns: row.returns,
+          costOfGoodsSold: row.costOfGoodsSold,
+          grossProfit: row.grossProfit,
+          uncostedSales: row.uncostedSales,
         };
       }),
       monthlyPerformance,

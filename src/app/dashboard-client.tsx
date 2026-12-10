@@ -148,13 +148,10 @@ type CurrentView =
   | "expenses"
   | "reports";
 
-function formatAmount(amount: string, unit: CurrencyUnit) {
-  let value = BigInt(amount);
-  if (unit === "TOMAN") {
-    value /= BigInt(10);
-  }
+import { formatCurrency } from "@/lib/currency";
 
-  return new Intl.NumberFormat("fa-IR").format(value);
+function formatAmount(amount: string, unit: CurrencyUnit) {
+  return formatCurrency(BigInt(amount), unit);
 }
 
 function formatPercentage(value: number) {

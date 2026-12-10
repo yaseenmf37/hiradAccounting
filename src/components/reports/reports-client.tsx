@@ -474,13 +474,18 @@ export default function ReportsClient({ currencyUnit }: Props) {
 
   const unit = data?.currencyUnit ?? currencyUnit;
 
+  const toDisplayNumber = (amount: string): number => {
+    const value = BigInt(amount);
+    return unit === "TOMAN" ? Number(value / 10n) : Number(value);
+  };
+
   const chartData =
     data?.monthlyPerformance.map((item) => ({
       month: formatMonth(item.month),
-      sales: Number(item.sales),
-      purchases: Number(item.purchases),
-      expenses: Number(item.expenses),
-      grossProfit: Number(item.grossProfit),
+      sales: toDisplayNumber(item.sales),
+      purchases: toDisplayNumber(item.purchases),
+      expenses: toDisplayNumber(item.expenses),
+      grossProfit: toDisplayNumber(item.grossProfit),
     })) ?? [];
 
   const summaryCards = data

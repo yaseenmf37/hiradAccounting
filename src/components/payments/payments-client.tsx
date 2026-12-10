@@ -141,16 +141,14 @@ const methodLabels: Record<PaymentMethod, string> = {
   CHECK: "چک",
 };
 
+import { formatCurrency, getCurrencyLabel } from "@/lib/currency";
+
 function formatAmount(value: string | number | bigint, unit: CurrencyUnit) {
-  let amount = BigInt(value);
-
-  if (unit === "TOMAN") amount /= BigInt(10);
-
-  return new Intl.NumberFormat("fa-IR").format(amount);
+  return formatCurrency(BigInt(value), unit);
 }
 
 function currencyLabel(unit: CurrencyUnit) {
-  return unit === "TOMAN" ? "تومان" : "ریال";
+  return getCurrencyLabel(unit);
 }
 
 function Modal({

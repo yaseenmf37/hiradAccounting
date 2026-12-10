@@ -28,6 +28,7 @@ import {
   Printer,
 } from "lucide-react";
 import DatePicker from "react-multi-date-picker";
+import { formatMoney } from "@/lib/currency";
 import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
 import gregorian from "react-date-object/calendars/gregorian";
@@ -263,18 +264,12 @@ export default function ContactsClient({
     () => navigator.onLine,
     () => true,
   );
-  
+
 function formatLedgerAmount(amount: string) {
-  const value = BigInt(amount);
-  const isNegative = value < BigInt(0);
-  const absoluteValue = isNegative ? -value : value;
-  const whole = currencyUnit === "TOMAN" ? absoluteValue / 10n : absoluteValue;
-  const fraction = currencyUnit === "TOMAN" ? absoluteValue % 10n : 0n;
-  const formatted = `${isNegative ? "−" : ""}${new Intl.NumberFormat("fa-IR").format(whole)}${fraction ? `٫${new Intl.NumberFormat("fa-IR").format(fraction)}` : ""}`;
-  return `${formatted} ${currencyUnit === "TOMAN" ? "تومان" : "ریال"}`;
+  return formatMoney(BigInt(amount), currencyUnit);
 }
 
-  const [contacts, setContacts] = useState<Contact[]>([]);
+const [contacts, setContacts] = useState<Contact[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState("");

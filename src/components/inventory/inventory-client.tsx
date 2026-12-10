@@ -16,6 +16,7 @@ import {
   getOfflineAccountKey,
   isOfflineWorkspaceUnlocked,
 } from "@/lib/offline-storage";
+import { formatCurrency, getCurrencyLabel } from "@/lib/currency";
 
 type Product = {
   id: string;
@@ -99,27 +100,7 @@ function formatNumber(value: string | number) {
 }
 
 function formatMoney(value: string, unit: CurrencyUnit) {
-  const parsed = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(value.trim());
-  if (!parsed) return `— ${unit === "TOMAN" ? "تومان" : "ریال"}`;
-
-  const [, sign, whole, fraction = ""] = parsed;
-  const roundedRial =
-    BigInt(whole) + (fraction[0] && fraction[0] >= "5" ? 1n : 0n);
-  const isNegative = sign === "-" && roundedRial !== 0n;
-  const displaySign = isNegative ? "−" : "";
-  const formatter = new Intl.NumberFormat("fa-IR");
-
-  if (unit === "RIAL") {
-    return `${displaySign}${formatter.format(roundedRial)} ریال`;
-  }
-
-  const wholeToman = roundedRial / 10n;
-  const rialRemainder = roundedRial % 10n;
-  const fractionalToman = rialRemainder
-    ? `٫${formatter.format(rialRemainder)}`
-    : "";
-
-  return `${displaySign}${formatter.format(wholeToman)}${fractionalToman} تومان`;
+  return `${formatCurrency(BigInt(value), unit)} ${getCurrencyLabel(unit)}`;
 }
 
 async function readResponse(response: Response) {
