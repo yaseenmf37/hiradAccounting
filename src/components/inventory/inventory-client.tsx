@@ -100,7 +100,34 @@ function formatNumber(value: string | number) {
 }
 
 function formatMoney(value: string, unit: CurrencyUnit) {
-  return `${formatCurrency(BigInt(value), unit)} ${getCurrencyLabel(unit)}`;
+  const parsed =
+    /^([+-]?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(value.trim());
+  if (!parsed) return `— ${getCurrencyLabel(unit)}`;
+
+  const [, sign, wholePart, fractionPart = "", exponentPart] = parsed;
+  const decimalPlaces =
+    fractionPart.length -
+    (exponentPart ? Number.parseInt(exponentPart, 10) : 0);
+  const digits = BigInt(`${wholePart}${fractionPart}`);
+  const isNegative = sign === "-" && digits !== 0n;
+
+  if (decimalPlaces <= 0) {
+    const integerRial = digits * 10n ** BigInt(-decimalPlaces);
+    return `${formatCurrency(isNegative ? -integerRial : integerRial, unit)} ${getCurrencyLabel(unit)}`;
+  }
+
+  const fractionDigits = decimalPlaces + (unit === "TOMAN" ? 1 : 0);
+  const denominator = 10n ** BigInt(fractionDigits);
+  const wholeDisplay = digits / denominator;
+  const fractionDisplay = (digits % denominator)
+    .toString()
+    .padStart(fractionDigits, "0")
+    .replace(/0+$/, "");
+  const formattedFraction = fractionDisplay
+    ? `٫${fractionDisplay.replace(/\d/g, (digit) => "۰۱۲۳۴۵۶۷۸۹"[Number(digit)])}`
+    : "";
+
+  return `${isNegative ? "−" : ""}${new Intl.NumberFormat("fa-IR").format(wholeDisplay)}${formattedFraction} ${getCurrencyLabel(unit)}`;
 }
 
 async function readResponse(response: Response) {
