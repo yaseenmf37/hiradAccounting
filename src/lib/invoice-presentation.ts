@@ -97,26 +97,18 @@ export function formatRialAsToman(rialAmount: bigint | string) {
   const amount = BigInt(rialAmount);
   const negative = amount < 0n;
   const absolute = negative ? -amount : amount;
-  const wholeToman = absolute / 10n;
-  const rialRemainder = absolute % 10n;
-  const sign = negative ? "−" : "";
-  const fraction = rialRemainder
-    ? `٫${persianNumberFormat.format(rialRemainder)}`
-    : "";
-  return `${sign}${persianNumberFormat.format(wholeToman)}${fraction} تومان`;
+  const wholeToman = (absolute + 5n) / 10n;
+  const sign = negative && wholeToman !== 0n ? "−" : "";
+  return `${sign}${persianNumberFormat.format(wholeToman)} تومان`;
 }
 
 export function rialAmountToPersianTomanWords(rialAmount: bigint | string) {
   const amount = BigInt(rialAmount);
   const negative = amount < 0n;
   const absolute = negative ? -amount : amount;
-  const wholeToman = absolute / 10n;
-  const rialRemainder = absolute % 10n;
+  const wholeToman = (absolute + 5n) / 10n;
   const words = numberToPersianWords(wholeToman);
-  const fractionWords = rialRemainder
-    ? ` و ${numberToPersianWords(rialRemainder)} دهم`
-    : "";
-  return `${negative ? "منفی " : ""}${words}${fractionWords} تومان`;
+  return `${negative && wholeToman !== 0n ? "منفی " : ""}${words} تومان`;
 }
 
 export function countInvoiceItemRows<T extends { productId: string }>(

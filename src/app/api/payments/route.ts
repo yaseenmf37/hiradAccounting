@@ -1,4 +1,5 @@
 
+import { createHash } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import {
@@ -11,6 +12,12 @@ import { getCurrentUser } from "@/lib/auth";
 import { toRial } from "@/lib/currency";
 import { prisma } from "@/lib/prisma";
 import {
+  allocatePaymentAcrossInvoices,
+  calculateInvoiceBalance,
+  getCreditedPaymentAmount,
+  groupPaymentRowsMatchOrder,
+} from "@/lib/payment-allocation";
+import {
   getCursorPage,
   parseCursorPageParams,
 } from "@/lib/cursor-pagination";
@@ -19,9 +26,12 @@ const paymentSchema = z.object({
   id: z.string().uuid().optional(),
   contactId: z.string().optional().nullable(),
   invoiceId: z.string().optional().nullable(),
+  invoiceIds: z.array(z.string().min(1)).min(2).max(50).optional(),
+  paymentGroupId: z.string().uuid().optional().nullable(),
   type: z.nativeEnum(PaymentType),
   method: z.nativeEnum(PaymentMethod),
   amount: z.number().int().positive().safe(),
+  discountAmount: z.number().int().nonnegative().safe().optional(),
   trackingNumber: z.string().trim().max(100).optional().nullable(),
   checkNumber: z.string().trim().max(100).optional().nullable(),
   checkIssuedAt: z.string().date().optional().nullable(),
@@ -33,6 +43,13 @@ const paymentSchema = z.object({
   paidAt: z.string().datetime().optional(),
 });
 
+function deterministicGroupPaymentId(paymentGroupId: string, index: number) {
+  const hash = createHash("sha256")
+    .update(`${paymentGroupId}:${index}`)
+    .digest("hex");
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
 function serializePayment(payment: {
   id: string;
   businessId: string;
@@ -42,6 +59,9 @@ function serializePayment(payment: {
   method: PaymentMethod;
   status: PaymentStatus;
   amount: bigint;
+  discountAmount?: bigint;
+  paymentGroupId?: string | null;
+  paymentGroupOrder?: number | null;
   trackingNumber: string | null;
   checkNumber?: string | null;
   checkIssuedAt?: Date | null;
@@ -67,6 +87,8 @@ function serializePayment(payment: {
   return {
     ...payment,
     amount: payment.amount.toString(),
+    discountAmount: (payment.discountAmount ?? 0n).toString(),
+    paymentGroupId: payment.paymentGroupId ?? null,
     checkIssuedAt: payment.checkIssuedAt?.toISOString() ?? null,
     checkDueAt: payment.checkDueAt?.toISOString() ?? null,
     checkClearedAt: payment.checkClearedAt?.toISOString() ?? null,
@@ -157,7 +179,7 @@ export async function GET(request: NextRequest) {
           : {}),
       };
 
-    const [rows, total, groupedPayments] = await prisma.$transaction([
+    const [rows, standaloneTotal, groupedEntities, groupedPayments] = await prisma.$transaction([
       prisma.payment.findMany({
         where,
         include: {
@@ -179,16 +201,22 @@ export async function GET(request: NextRequest) {
           ? { cursor: { id: pagination.cursor }, skip: 1 }
           : {}),
       }),
-      prisma.payment.count({ where }),
+      prisma.payment.count({ where: { AND: [where, { paymentGroupId: null }] } }),
+      prisma.payment.groupBy({
+        by: ["paymentGroupId"],
+        where: { AND: [where, { paymentGroupId: { not: null } }] },
+        orderBy: { paymentGroupId: "asc" },
+      }),
       prisma.payment.groupBy({
         by: ["type", "status", "method", "checkClearedAt"] as const,
         where,
         orderBy: [{ type: "asc" }, { status: "asc" }, { method: "asc" }],
-        _sum: { amount: true },
+        _sum: { amount: true, discountAmount: true },
         _count: { _all: true },
       }),
     ]);
     const page = getCursorPage(rows, pagination.limit);
+    const total = standaloneTotal + groupedEntities.length;
     const stats = groupedPayments.reduce(
       (result, group) => {
         if (group.status !== PaymentStatus.CONFIRMED) return result;
@@ -202,21 +230,94 @@ export async function GET(request: NextRequest) {
         }
         if (group.type === PaymentType.RECEIPT) {
           result.receipts += group._sum?.amount ?? 0n;
+          result.discounts += group._sum?.discountAmount ?? 0n;
         } else {
           result.payments += group._sum?.amount ?? 0n;
         }
         return result;
       },
-      { receipts: 0n, payments: 0n, confirmedCount: 0 },
+      { receipts: 0n, payments: 0n, discounts: 0n, confirmedCount: 0 },
     );
+    const pageGroupIds = [
+      ...new Set(
+        page.items
+          .map((payment) => payment.paymentGroupId)
+          .filter((paymentGroupId): paymentGroupId is string => Boolean(paymentGroupId)),
+      ),
+    ];
+    let matchingGroupRows: { id: string; paymentGroupId: string | null }[] = [];
+    let allGroupRows: Awaited<ReturnType<typeof prisma.payment.findMany>> = [];
+    if (pageGroupIds.length > 0) {
+      [matchingGroupRows, allGroupRows] = await Promise.all([
+        prisma.payment.findMany({
+          where: {
+            AND: [where, { paymentGroupId: { in: pageGroupIds } }],
+          },
+          select: { id: true, paymentGroupId: true },
+          orderBy: [{ paidAt: "desc" }, { id: "desc" }],
+        }),
+        prisma.payment.findMany({
+          where: {
+            businessId: user.business.id,
+            paymentGroupId: { in: pageGroupIds },
+          },
+          include: {
+            contact: { select: { id: true, name: true } },
+            invoice: {
+              select: {
+                id: true,
+                invoiceNumber: true,
+                type: true,
+                status: true,
+                total: true,
+                contactNameSnapshot: true,
+              },
+            },
+          },
+          orderBy: [
+            { paymentGroupOrder: "asc" },
+            { createdAt: "asc" },
+            { id: "asc" },
+          ],
+        }),
+      ]);
+    }
+    const groupRepresentativeIds = new Map<string, string>();
+    for (const payment of matchingGroupRows) {
+      if (payment.paymentGroupId && !groupRepresentativeIds.has(payment.paymentGroupId)) {
+        groupRepresentativeIds.set(payment.paymentGroupId, payment.id);
+      }
+    }
+    const serializedGroupRows = new Map<string, ReturnType<typeof serializePayment>[]>();
+    for (const payment of allGroupRows) {
+      if (!payment.paymentGroupId) continue;
+      const current = serializedGroupRows.get(payment.paymentGroupId) ?? [];
+      current.push(serializePayment(payment));
+      serializedGroupRows.set(payment.paymentGroupId, current);
+    }
 
     return NextResponse.json({
-      payments: page.items.map(serializePayment),
+      payments: page.items.map((payment) => {
+        if (!payment.paymentGroupId) return serializePayment(payment);
+        const groupRepresentativeId =
+          groupRepresentativeIds.get(payment.paymentGroupId) ?? payment.id;
+        return {
+          ...serializePayment(payment),
+          groupRepresentativeId,
+          ...(payment.id === groupRepresentativeId
+            ? {
+                groupPayments:
+                  serializedGroupRows.get(payment.paymentGroupId) ?? [],
+              }
+            : {}),
+        };
+      }),
       total,
       nextCursor: page.nextCursor,
       stats: {
         receipts: stats.receipts.toString(),
         payments: stats.payments.toString(),
+        discounts: stats.discounts.toString(),
         confirmedCount: stats.confirmedCount,
       },
     });
@@ -254,10 +355,11 @@ export async function POST(request: NextRequest) {
     }
 
     const data = parsed.data;
+    const isGroupPayment = Boolean(data.invoiceIds?.length);
     const idempotencyKey = request.headers.get("Idempotency-Key")?.trim();
     if (
       (idempotencyKey && (idempotencyKey.length < 16 || idempotencyKey.length > 128)) ||
-      (idempotencyKey && data.id !== idempotencyKey) ||
+      (idempotencyKey && !isGroupPayment && data.id !== idempotencyKey) ||
       (data.id && !idempotencyKey)
     ) {
       return NextResponse.json(
@@ -268,6 +370,50 @@ export async function POST(request: NextRequest) {
     if (data.method === PaymentMethod.LEDGER) {
       return NextResponse.json(
         { error: "ثبت حساب دفتری فقط از طریق برنامه پرداخت فاکتور امکان‌پذیر است." },
+        { status: 400 },
+      );
+    }
+    const paymentGroupId = data.paymentGroupId || null;
+    if (isGroupPayment) {
+      if (data.invoiceId) {
+        return NextResponse.json(
+          { error: "در پرداخت چندفاکتوری نباید فاکتور تکی ارسال شود." },
+          { status: 400 },
+        );
+      }
+      if (!paymentGroupId) {
+        return NextResponse.json(
+          { error: "شناسه پرداخت گروهی لازم است." },
+          { status: 400 },
+        );
+      }
+      if (data.id) {
+        return NextResponse.json(
+          { error: "در پرداخت گروهی فقط شناسه گروه ارسال می‌شود." },
+          { status: 400 },
+        );
+      }
+      if (idempotencyKey !== paymentGroupId) {
+        return NextResponse.json(
+          { error: "کلید تکرارناپذیری پرداخت گروهی معتبر نیست." },
+          { status: 400 },
+        );
+      }
+      if (new Set(data.invoiceIds).size !== data.invoiceIds!.length) {
+        return NextResponse.json(
+          { error: "فاکتور تکراری در فهرست پرداخت گروهی وجود دارد." },
+          { status: 400 },
+        );
+      }
+    } else if (paymentGroupId) {
+      return NextResponse.json(
+        { error: "شناسه پرداخت گروهی فقط در پرداخت چندفاکتوری مجاز است." },
+        { status: 400 },
+      );
+    }
+    if ((data.discountAmount ?? 0) > 0 && data.type !== PaymentType.RECEIPT) {
+      return NextResponse.json(
+        { error: "تخفیف پرداخت فقط هنگام دریافت از مشتری روی فاکتور فروش مجاز است." },
         { status: 400 },
       );
     }
@@ -302,6 +448,10 @@ export async function POST(request: NextRequest) {
     }
 
     const amount = toRial(BigInt(data.amount), business.currencyUnit);
+    const discountRial = toRial(
+      BigInt(data.discountAmount ?? 0),
+      business.currencyUnit,
+    );
 
     if (amount <= BigInt(0)) {
       return NextResponse.json(
@@ -316,6 +466,7 @@ export async function POST(request: NextRequest) {
       type: data.type,
       method: data.method,
       amount,
+      discountAmount: discountRial,
       trackingNumber: data.trackingNumber || null,
       checkNumber: data.method === PaymentMethod.CHECK
         ? data.checkNumber || data.trackingNumber || null
@@ -343,6 +494,7 @@ export async function POST(request: NextRequest) {
       type: PaymentType;
       method: PaymentMethod;
       amount: bigint;
+      discountAmount?: bigint;
       trackingNumber: string | null;
       checkNumber: string | null;
       checkIssuedAt: Date | null;
@@ -358,6 +510,7 @@ export async function POST(request: NextRequest) {
       existing.type === expectedPayment.type &&
       existing.method === expectedPayment.method &&
       existing.amount === expectedPayment.amount &&
+      (existing.discountAmount ?? 0n) === expectedPayment.discountAmount &&
       existing.trackingNumber === expectedPayment.trackingNumber &&
       existing.checkNumber === expectedPayment.checkNumber &&
       (existing.checkIssuedAt?.getTime() ?? null) === expectedPayment.checkIssuedAt &&
@@ -390,6 +543,202 @@ export async function POST(request: NextRequest) {
 
     try {
     const payment = await prisma.$transaction(async (tx) => {
+      if (isGroupPayment && paymentGroupId) {
+        const invoiceIds = data.invoiceIds!;
+        const rowIds = invoiceIds.map((_, index) =>
+          deterministicGroupPaymentId(paymentGroupId, index),
+        );
+        const matchesGroupRow = (existing: {
+          contactId: string | null;
+          type: PaymentType;
+          method: PaymentMethod;
+          amount: bigint;
+          discountAmount?: bigint;
+          trackingNumber: string | null;
+          checkNumber: string | null;
+          checkIssuedAt: Date | null;
+          checkDueAt: Date | null;
+          checkClearedAt: Date | null;
+          payableTo: string | null;
+          destinationDetails: string | null;
+          description: string | null;
+          paidAt: Date;
+        }) =>
+          (!data.contactId || existing.contactId === data.contactId) &&
+          existing.type === expectedPayment.type &&
+          existing.method === expectedPayment.method &&
+          existing.trackingNumber === expectedPayment.trackingNumber &&
+          existing.checkNumber === expectedPayment.checkNumber &&
+          (existing.checkIssuedAt?.getTime() ?? null) === expectedPayment.checkIssuedAt &&
+          (existing.checkDueAt?.getTime() ?? null) === expectedPayment.checkDueAt &&
+          (existing.checkClearedAt?.getTime() ?? null) === expectedPayment.checkClearedAt &&
+          existing.payableTo === expectedPayment.payableTo &&
+          existing.destinationDetails === expectedPayment.destinationDetails &&
+          existing.description === expectedPayment.description &&
+          (expectedPayment.paidAt === null ||
+            existing.paidAt.getTime() === expectedPayment.paidAt);
+
+        const existingRows = await tx.payment.findMany({
+          where: { id: { in: rowIds }, businessId },
+          include: paymentInclude,
+        });
+        if (existingRows.length > 0) {
+          const fingerprintMatches =
+            existingRows.reduce((sum, row) => sum + row.amount, 0n) === amount &&
+            existingRows.reduce((sum, row) => sum + (row.discountAmount ?? 0n), 0n) ===
+              discountRial &&
+            groupPaymentRowsMatchOrder(
+              existingRows,
+              paymentGroupId,
+              rowIds,
+              invoiceIds,
+            ) &&
+            existingRows.every(matchesGroupRow);
+          if (!fingerprintMatches) {
+            throw new Error("IDEMPOTENCY_CONFLICT");
+          }
+          return { __group: true as const, payments: existingRows };
+        }
+
+        const groupInvoices = await tx.invoice.findMany({
+          where: { id: { in: invoiceIds }, businessId },
+          include: {
+            salesReturns: { select: { total: true } },
+            purchaseReturns: { select: { total: true } },
+            payments: {
+              where: { status: PaymentStatus.CONFIRMED },
+              select: {
+                amount: true,
+                discountAmount: true,
+                method: true,
+                checkClearedAt: true,
+              },
+            },
+          },
+        });
+        if (groupInvoices.length !== invoiceIds.length) {
+          throw new Error("INVOICE_NOT_FOUND");
+        }
+        const invoicesById = new Map(groupInvoices.map((i) => [i.id, i]));
+        const orderedInvoices = invoiceIds.map((id) => invoicesById.get(id)!);
+
+        if (orderedInvoices.some((invoice) => invoice.status !== "ISSUED")) {
+          throw new Error("INVOICE_NOT_PAYABLE");
+        }
+        const expectedTypes = new Set(
+          orderedInvoices.map((invoice) =>
+            invoice.type === "SALE" ? PaymentType.RECEIPT : PaymentType.PAYMENT,
+          ),
+        );
+        if (expectedTypes.size !== 1 || data.type !== [...expectedTypes][0]) {
+          throw new Error("PAYMENT_TYPE_MISMATCH");
+        }
+        const contactIds = new Set(orderedInvoices.map((i) => i.contactId));
+        if (contactIds.size !== 1) {
+          throw new Error("GROUP_CONTACT_MISMATCH");
+        }
+        const commonContactId = [...contactIds][0];
+        if (data.contactId && commonContactId && data.contactId !== commonContactId) {
+          throw new Error("CONTACT_MISMATCH");
+        }
+        const resolvedContactId = data.contactId || commonContactId || null;
+        if (
+          discountRial > 0n &&
+          !orderedInvoices.every((invoice) => invoice.type === "SALE")
+        ) {
+          throw new Error("PAYMENT_DISCOUNT_NOT_ALLOWED");
+        }
+        if (resolvedContactId) {
+          const contact = await tx.contact.findFirst({
+            where: { id: resolvedContactId, businessId },
+            select: { id: true },
+          });
+          if (!contact) throw new Error("CONTACT_NOT_FOUND");
+        }
+
+        const balances = orderedInvoices.map((invoice) => {
+          const returnedAmount = [
+            ...invoice.salesReturns,
+            ...invoice.purchaseReturns,
+          ].reduce((sum, item) => sum + item.total, 0n);
+          const balance = calculateInvoiceBalance(
+            invoice.total,
+            returnedAmount,
+            invoice.payments,
+          );
+          return balance > 0n ? balance : 0n;
+        });
+        const allocation = allocatePaymentAcrossInvoices(
+          orderedInvoices.map((invoice, index) => ({
+            id: invoice.id,
+            balance: balances[index],
+          })),
+          amount,
+          discountRial,
+        );
+        if (allocation.unallocatedCash > 0n || allocation.unallocatedDiscount > 0n) {
+          throw new Error("GROUP_OVERPAYMENT");
+        }
+
+        const createdRows = [];
+        for (let index = 0; index < allocation.allocations.length; index += 1) {
+          const allocationRow = allocation.allocations[index];
+          const invoice = orderedInvoices[index];
+          const cashShare = allocationRow.cashAmount;
+          const discountShare = allocationRow.discountAmount;
+          if (cashShare + discountShare <= 0n) continue;
+          createdRows.push(
+            await tx.payment.create({
+              data: {
+                id: rowIds[index],
+                businessId,
+                contactId: resolvedContactId,
+                invoiceId: invoice.id,
+                paymentGroupId,
+                paymentGroupOrder: index,
+                type: data.type,
+                method: data.method,
+                amount: cashShare,
+                discountAmount: discountShare,
+                trackingNumber: data.trackingNumber || null,
+                checkNumber:
+                  data.method === PaymentMethod.CHECK
+                    ? data.checkNumber || data.trackingNumber || null
+                    : null,
+                checkIssuedAt:
+                  data.method === PaymentMethod.CHECK && data.checkIssuedAt
+                    ? new Date(`${data.checkIssuedAt}T00:00:00.000Z`)
+                    : null,
+                checkDueAt:
+                  data.method === PaymentMethod.CHECK && data.checkDueAt
+                    ? new Date(`${data.checkDueAt}T00:00:00.000Z`)
+                    : null,
+                checkClearedAt:
+                  data.method === PaymentMethod.CHECK && data.checkClearedAt
+                    ? new Date(`${data.checkClearedAt}T00:00:00.000Z`)
+                    : null,
+                payableTo:
+                  data.method === PaymentMethod.CHECK
+                    ? data.payableTo || null
+                    : null,
+                destinationDetails:
+                  data.method === PaymentMethod.CARD_TO_CARD ||
+                  data.method === PaymentMethod.POS
+                    ? data.destinationDetails || null
+                    : null,
+                description: data.description || null,
+                paidAt: data.paidAt ? new Date(data.paidAt) : new Date(),
+              },
+              include: paymentInclude,
+            }),
+          );
+        }
+        if (createdRows.length === 0) {
+          throw new Error("GROUP_OVERPAYMENT");
+        }
+        return { __group: true as const, payments: createdRows };
+      }
+
       if (data.id) {
         const relatedInvoice = data.invoiceId
           ? await tx.invoice.findFirst({
@@ -421,7 +770,7 @@ export async function POST(request: NextRequest) {
             purchaseReturns: { select: { total: true } },
             payments: {
               where: { status: PaymentStatus.CONFIRMED },
-                select: { amount: true, method: true, checkClearedAt: true },
+                select: { amount: true, discountAmount: true, method: true, checkClearedAt: true },
             },
           },
         });
@@ -451,21 +800,29 @@ export async function POST(request: NextRequest) {
           contactId = invoice.contactId;
         }
 
-        const alreadyPaid = invoice.payments.reduce(
-          (sum, item) => item.method === PaymentMethod.LEDGER ||
-            (item.method === PaymentMethod.CHECK && item.checkClearedAt === null)
-            ? sum
-            : sum + item.amount,
-          BigInt(0),
+        const alreadyCredited = invoice.payments.reduce(
+          (sum, item) => sum + getCreditedPaymentAmount(item),
+          0n,
         );
+
+        if (
+          discountRial > 0n &&
+          !(invoice.type === "SALE" && data.type === PaymentType.RECEIPT)
+        ) {
+          throw new Error("PAYMENT_DISCOUNT_NOT_ALLOWED");
+        }
 
         const returnedAmount = [
           ...invoice.salesReturns,
           ...invoice.purchaseReturns,
         ].reduce((sum, item) => sum + item.total, 0n);
-        if (alreadyPaid + amount + returnedAmount > invoice.total) {
+        if (alreadyCredited + amount + discountRial + returnedAmount > invoice.total) {
           throw new Error("OVERPAYMENT");
         }
+      }
+
+      if (discountRial > 0n && !data.invoiceId) {
+        throw new Error("PAYMENT_DISCOUNT_NOT_ALLOWED");
       }
 
       if (contactId) {
@@ -488,6 +845,7 @@ export async function POST(request: NextRequest) {
           type: data.type,
           method: data.method,
           amount,
+          discountAmount: discountRial,
           trackingNumber: data.trackingNumber || null,
           checkNumber: data.method === PaymentMethod.CHECK
             ? data.checkNumber || data.trackingNumber || null
@@ -513,6 +871,18 @@ export async function POST(request: NextRequest) {
       });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
+    if ("__group" in payment) {
+      return NextResponse.json(
+        {
+          payments: payment.payments.map((row) => serializePayment(row)),
+          paymentGroupId,
+          totalAmount: amount.toString(),
+          totalDiscountAmount: discountRial.toString(),
+        },
+        { status: 201 },
+      );
+    }
+
     return NextResponse.json(
       { payment: serializePayment(payment) },
       { status: 201 },
@@ -521,6 +891,60 @@ export async function POST(request: NextRequest) {
       if (error instanceof Error && error.message === "IDEMPOTENCY_CONFLICT") {
         return NextResponse.json(
           { error: "کلید عملیات پرداخت قبلاً با اطلاعات دیگری استفاده شده است." },
+          { status: 409 },
+        );
+      }
+      if (
+        paymentGroupId &&
+        data.invoiceIds &&
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2002"
+      ) {
+        const rowIds = data.invoiceIds.map((_, index) =>
+          deterministicGroupPaymentId(paymentGroupId, index),
+        );
+        const existingRows = await prisma.payment.findMany({
+          where: { id: { in: rowIds }, businessId },
+          include: paymentInclude,
+        });
+        const fingerprintMatches =
+          existingRows.length > 0 &&
+          groupPaymentRowsMatchOrder(
+            existingRows,
+            paymentGroupId,
+            rowIds,
+            data.invoiceIds!,
+          ) &&
+          existingRows.reduce((sum, row) => sum + row.amount, 0n) === amount &&
+          existingRows.reduce((sum, row) => sum + (row.discountAmount ?? 0n), 0n) ===
+            discountRial &&
+          existingRows.every(
+            (row) =>
+              row.type === expectedPayment.type &&
+              row.method === expectedPayment.method &&
+              row.trackingNumber === expectedPayment.trackingNumber &&
+              row.checkNumber === expectedPayment.checkNumber &&
+              (row.checkIssuedAt?.getTime() ?? null) ===
+                expectedPayment.checkIssuedAt &&
+              (row.checkDueAt?.getTime() ?? null) === expectedPayment.checkDueAt &&
+              (row.checkClearedAt?.getTime() ?? null) ===
+                expectedPayment.checkClearedAt &&
+              row.payableTo === expectedPayment.payableTo &&
+              row.destinationDetails === expectedPayment.destinationDetails &&
+              row.description === expectedPayment.description &&
+              (expectedPayment.paidAt === null ||
+                row.paidAt.getTime() === expectedPayment.paidAt),
+          );
+        if (fingerprintMatches) {
+          return NextResponse.json({
+            payments: existingRows.map((row) => serializePayment(row)),
+            paymentGroupId,
+            totalAmount: amount.toString(),
+            totalDiscountAmount: discountRial.toString(),
+          });
+        }
+        return NextResponse.json(
+          { error: "کلید عملیات پرداخت گروهی قبلاً با اطلاعات دیگری استفاده شده است." },
           { status: 409 },
         );
       }
@@ -557,6 +981,12 @@ export async function POST(request: NextRequest) {
         CONTACT_MISMATCH:
           "طرف حساب انتخاب‌شده با طرف حساب فاکتور مطابقت ندارد.",
         CONTACT_NOT_FOUND: "طرف حساب پیدا نشد.",
+        GROUP_CONTACT_MISMATCH:
+          "همه فاکتورهای پرداخت گروهی باید از یک طرف حساب باشند.",
+        GROUP_OVERPAYMENT:
+          "مبلغ پرداخت و تخفیف از مجموع مانده فاکتورهای انتخاب‌شده بیشتر است.",
+        PAYMENT_DISCOUNT_NOT_ALLOWED:
+          "تخفیف پرداخت فقط برای فاکتور فروش هنگام دریافت وجه مجاز است.",
         OVERPAYMENT: "مبلغ پرداخت از مانده فاکتور بیشتر است.",
       };
 

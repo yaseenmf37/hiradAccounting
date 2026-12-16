@@ -18,7 +18,10 @@ type Props = {
 
 function toDisplayNumber(amount: number, unit: Props["currencyUnit"]): number {
   const value = BigInt(Math.round(amount));
-  return unit === "TOMAN" ? Number(value / 10n) : Number(value);
+  if (unit === "RIAL") return Number(value);
+  const absolute = value < 0n ? -value : value;
+  const rounded = (absolute + 5n) / 10n;
+  return Number(value < 0n ? -rounded : rounded);
 }
 
 export default function SalesChart({ data, currencyUnit }: Props) {
@@ -67,7 +70,7 @@ export default function SalesChart({ data, currencyUnit }: Props) {
           tickFormatter={(value) =>
             new Intl.NumberFormat("fa-IR", {
               notation: "compact",
-              maximumFractionDigits: 1,
+              maximumFractionDigits: 0,
             }).format(value)
           }
         />

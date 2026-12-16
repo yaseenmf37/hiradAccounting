@@ -174,10 +174,14 @@ export async function GET() {
             where: { status: "CONFIRMED" },
             select: {
               amount: true,
+              discountAmount: true,
               type: true,
               method: true,
+              checkClearedAt: true,
             },
           },
+          salesReturns: { select: { total: true } },
+          purchaseReturns: { select: { total: true } },
         },
         orderBy: { invoiceDate: "desc" },
         take: 5,
@@ -260,11 +264,18 @@ const previousPurchases =
 
       const paidAmount = invoice.payments.reduce(
         (sum, payment) =>
-          payment.type === expectedPaymentType && payment.method !== "LEDGER"
-            ? sum + payment.amount
+          payment.type === expectedPaymentType &&
+          payment.method !== "LEDGER" &&
+          (payment.method !== "CHECK" || payment.checkClearedAt)
+            ? sum + payment.amount + (payment.discountAmount ?? 0n)
             : sum,
         0n
       );
+
+      const returnsAmount =
+        invoice.salesReturns.reduce((sum, item) => sum + item.total, 0n) +
+        invoice.purchaseReturns.reduce((sum, item) => sum + item.total, 0n);
+      const netAmount = invoice.total - returnsAmount;
 
       let paymentStatus = "UNPAID";
 
@@ -272,7 +283,7 @@ const previousPurchases =
         paymentStatus = "DRAFT";
       } else if (invoice.status === "CANCELLED") {
         paymentStatus = "CANCELLED";
-      } else if (paidAmount >= invoice.total) {
+      } else if (paidAmount >= netAmount) {
         paymentStatus = "PAID";
       } else if (paidAmount > 0n) {
         paymentStatus = "PARTIAL";

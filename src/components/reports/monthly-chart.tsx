@@ -88,6 +88,7 @@ export default function MonthlyChart({ data, unit }: Props) {
           tickFormatter={(value) =>
             new Intl.NumberFormat("fa-IR", {
               notation: "compact",
+              maximumFractionDigits: 0,
             }).format(value)
           }
         />

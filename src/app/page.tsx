@@ -11,7 +11,8 @@ type DashboardView =
   | "sales-invoices"
   | "payments"
   | "expenses"
-  | "reports";
+  | "reports"
+  | "returns";
 const views = new Set<DashboardView>([
   "dashboard",
   "inventory",
@@ -21,6 +22,7 @@ const views = new Set<DashboardView>([
   "payments",
   "expenses",
   "reports",
+  "returns",
 ]);
 
 export default async function Home({

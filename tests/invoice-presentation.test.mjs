@@ -81,15 +81,15 @@ test("print discount allocation preserves the total discount across rows", () =>
   assert.equal(allocateInvoiceItemDiscounts(100n, [{ total: "invalid" }]), null);
 });
 
-test("Rial totals format in Toman and Persian words including zero, fractions, and large values", () => {
+test("Rial totals format in whole Toman and Persian words including zero, rounding, and large values", () => {
   assert.equal(formatRialAsToman("9000000"), "۹۰۰٬۰۰۰ تومان");
   assert.equal(rialAmountToPersianTomanWords("9000000"), "نهصد هزار تومان");
   assert.equal(formatRialAsToman("0"), "۰ تومان");
   assert.equal(rialAmountToPersianTomanWords("0"), "صفر تومان");
-  assert.equal(formatRialAsToman("15"), "۱٫۵ تومان");
-  assert.equal(rialAmountToPersianTomanWords("15"), "یک و پنج دهم تومان");
-  assert.equal(rialAmountToPersianTomanWords("1"), "صفر و یک دهم تومان");
-  assert.equal(rialAmountToPersianTomanWords("-15"), "منفی یک و پنج دهم تومان");
+  assert.equal(formatRialAsToman("15"), "۲ تومان");
+  assert.equal(rialAmountToPersianTomanWords("15"), "دو تومان");
+  assert.equal(rialAmountToPersianTomanWords("1"), "صفر تومان");
+  assert.equal(rialAmountToPersianTomanWords("-15"), "منفی دو تومان");
   assert.equal(numberToPersianWords("123456"), "یکصد و بیست و سه هزار و چهارصد و پنجاه و شش");
   assert.equal(numberToPersianWords("900000000000000000"), "نهصد کوادریلیون");
   assert.equal(rialAmountToPersianTomanWords("9000000000000000000"), "نهصد کوادریلیون تومان");

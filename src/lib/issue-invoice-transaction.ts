@@ -20,6 +20,7 @@ function logTxStep(
   stage: string,
   data?: Record<string, unknown>,
 ) {
+  if (process.env.NODE_ENV === "production") return;
   console.log(`[ISSUE_INVOICE_TX][${requestId}][${invoiceId}][${stage}]`, JSON.stringify(data ?? {}));
 }
 
@@ -400,20 +401,22 @@ export async function issueInvoiceInTransaction(
           averageCost: expected.averageCost !== actual.averageCost,
           inventoryValue: expected.inventoryValue !== actual.inventoryValue,
         };
-        console.error("[STOCK_CONFLICT][DIAG]", JSON.stringify({
-          invoiceId: invoice.id,
-          invoiceNumber: invoice.invoiceNumber,
-          productId: update.productId,
-          businessId,
-          expected,
-          actual,
-          diff,
-          newValues: {
-            stock: update.newStock.toString(),
-            averageCost: update.newAverageCost.toString(),
-            inventoryValue: update.newInventoryValue.toString(),
-          },
-        }));
+        if (process.env.NODE_ENV !== "production") {
+          console.error("[STOCK_CONFLICT][DIAG]", JSON.stringify({
+            invoiceId: invoice.id,
+            invoiceNumber: invoice.invoiceNumber,
+            productId: update.productId,
+            businessId,
+            expected,
+            actual,
+            diff,
+            newValues: {
+              stock: update.newStock.toString(),
+              averageCost: update.newAverageCost.toString(),
+              inventoryValue: update.newInventoryValue.toString(),
+            },
+          }));
+        }
         throw new Error("STOCK_CONFLICT");
       }
     }

@@ -78,22 +78,19 @@ export function fromRialWithFraction(
 
 /**
  * فرمت مبلغ برای نمایش در رابط کاربری
- * اعشار تومان (۱ رقم) حفظ می‌شوند، صفرهای پایان حذف می‌شوند
+ * نمایش بدون اعشار: مبلغ تومان به نزدیک‌ترین تومان گرد می‌شود
  */
 export function formatCurrency(
   amountInRial: bigint,
   unit: CurrencyUnit
 ): string {
-  const { whole, fraction, isNegative } = fromRialWithFraction(amountInRial, unit);
-  const sign = isNegative ? "−" : "";
-  const formattedWhole = persianNumberFormat.format(whole);
+  const isNegative = amountInRial < 0n;
+  const absolute = isNegative ? -amountInRial : amountInRial;
+  const displayWhole =
+    unit === "TOMAN" ? (absolute + 5n) / 10n : absolute;
+  const sign = isNegative && displayWhole !== 0n ? "−" : "";
 
-  if (unit === "RIAL") {
-    return `${sign}${formattedWhole}`;
-  }
-
-  const fractionalPart = fraction !== 0n ? `٫${fraction}` : "";
-  return `${sign}${formattedWhole}${fractionalPart}`;
+  return `${sign}${persianNumberFormat.format(displayWhole)}`;
 }
 
 /**

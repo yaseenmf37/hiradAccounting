@@ -265,12 +265,15 @@ model Payment {
   purchaseReturnId  String?
   salesReturnId     String?
   allocationBatchId String?
+  paymentGroupId    String?
+  paymentGroupOrder Int?
 
   type   PaymentType
   method PaymentMethod
   status PaymentStatus @default(CONFIRMED)
 
-  amount             BigInt
+  amount         BigInt
+  discountAmount BigInt @default(0)
   trackingNumber     String?
   description        String?
   checkNumber        String?
@@ -299,6 +302,8 @@ model Payment {
   @@index([businessId, purchaseReturnId])
   @@index([businessId, salesReturnId])
   @@index([invoiceId, allocationBatchId, status])
+  @@unique([businessId, paymentGroupId, paymentGroupOrder])
+  @@unique([businessId, paymentGroupId, invoiceId])
 }
 
 enum PaymentMethod {
@@ -451,6 +456,9 @@ model PurchaseReturnItem {
   quantity         Decimal        @db.Decimal(18, 3)
   amount           BigInt
   inventoryCost    BigInt
+  productName      String?
+  productSku       String?
+  unitPrice        BigInt?
   purchaseReturn   PurchaseReturn @relation(fields: [purchaseReturnId], references: [id], onDelete: Cascade)
   invoiceItem      InvoiceItem    @relation(fields: [invoiceItemId], references: [id], onDelete: Restrict)
   product          Product        @relation(fields: [productId], references: [id])
@@ -492,6 +500,9 @@ model SalesReturnItem {
   quantity      Decimal     @db.Decimal(18, 3)
   amount        BigInt
   inventoryCost BigInt
+  productName   String?
+  productSku    String?
+  unitPrice     BigInt?
   salesReturn   SalesReturn @relation(fields: [salesReturnId, businessId, invoiceId], references: [id, businessId, invoiceId], onDelete: Restrict)
   invoiceItem   InvoiceItem @relation(fields: [invoiceItemId, invoiceId, productId], references: [id, invoiceId, productId], onDelete: Restrict)
   product       Product     @relation(fields: [productId, businessId], references: [id, businessId], onDelete: Restrict)

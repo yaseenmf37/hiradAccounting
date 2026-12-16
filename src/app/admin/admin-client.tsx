@@ -112,7 +112,7 @@ export default function AdminClient({
   }, []);
 
   useEffect(() => {
-    void loadBusinesses();
+    void Promise.resolve().then(loadBusinesses);
   }, [loadBusinesses]);
 
   const filteredBusinesses = useMemo(() => {

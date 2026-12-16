@@ -17,6 +17,7 @@ import {
   Wallet,
   TrendingUp,
   FileText,
+  Undo2,
   MoreHorizontal,
   LogOut,
   KeyRound,
@@ -74,6 +75,10 @@ const ReportsClient = dynamic(
   () => import("@/components/reports/reports-client"),
   { loading: SectionLoading }
 );
+const ReturnsClient = dynamic(
+  () => import("@/components/returns/returns-client"),
+  { loading: SectionLoading }
+);
 const DashboardSalesChart = dynamic(
   () => import("@/components/dashboard/sales-chart"),
   {
@@ -94,6 +99,7 @@ const menu = [
   { title: "گزارش‌های مالی", icon: ChartNoAxesCombined },
   { title: "دریافت و پرداخت", icon: Wallet },
   { title: "مدیریت هزینه‌ها", icon: Wallet },
+  { title: "تاریخچه مرجوعی‌ها", icon: Undo2 },
 ];
 
 type DashboardUser = {
@@ -146,7 +152,8 @@ type CurrentView =
   | "sales-invoices"
   | "payments"
   | "expenses"
-  | "reports";
+  | "reports"
+  | "returns";
 
 import { formatCurrency } from "@/lib/currency";
 
@@ -167,6 +174,7 @@ function formatDate(date: string) {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
+    timeZone: "Asia/Tehran",
   }).format(new Date(date));
 }
 
@@ -293,6 +301,11 @@ export default function DashboardClient({
   const [visitedViews, setVisitedViews] = useState<CurrentView[]>([initialView]);
   const [quickAction, setQuickAction] = useState<QuickAction | null>(null);
   const [quickActionRequestId, setQuickActionRequestId] = useState(0);
+  const [pendingInvoiceOpen, setPendingInvoiceOpen] = useState<{
+    id: string;
+    type: "SALE" | "PURCHASE";
+    requestId: number;
+  } | null>(null);
 
   const [passwordSaving, setPasswordSaving] = useState(false);
   const [passwordError, setPasswordError] = useState("");
@@ -548,7 +561,7 @@ export default function DashboardClient({
     ) {
       router.push(`/?view=${encodeURIComponent(view)}`, { scroll: false });
     }
-    if (action && view !== "dashboard" && view !== "reports") {
+    if (action && view !== "dashboard" && view !== "reports" && view !== "returns") {
       const requestId = quickActionRequestId + 1;
       setQuickActionRequestId(requestId);
       setQuickAction({ action, requestId, targetView: view });
@@ -592,6 +605,10 @@ export default function DashboardClient({
         title: "گزارش‌های مالی",
         description: "بررسی عملکرد مالی کسب‌وکار",
       },
+      returns: {
+        title: "تاریخچه مرجوعی‌ها",
+        description: "مشاهده و چاپ رسیدهای مرجوعی فروش و خرید",
+      },
     };
 
   const activeView = viewTitles[currentView];
@@ -604,6 +621,7 @@ export default function DashboardClient({
     "گزارش‌های مالی": "reports",
     "دریافت و پرداخت": "payments",
     "مدیریت هزینه‌ها": "expenses",
+    "تاریخچه مرجوعی‌ها": "returns",
   };
   const renderNavigation = () => menu.map((item) => {
     const targetView = viewByTitle[item.title];
@@ -828,6 +846,7 @@ export default function DashboardClient({
                 businessId={user.business?.id ?? ""}
                 currencyUnit={currencyUnit}
                 initialType="PURCHASE"
+                pendingOpenInvoice={pendingInvoiceOpen}
                 quickAction={
                   quickAction?.targetView === "purchase-invoices" &&
                   quickAction.action === "invoice"
@@ -846,6 +865,7 @@ export default function DashboardClient({
                 businessId={user.business?.id ?? ""}
                 currencyUnit={currencyUnit}
                 initialType="SALE"
+                pendingOpenInvoice={pendingInvoiceOpen}
                 quickAction={
                   quickAction?.targetView === "sales-invoices" &&
                   quickAction.action === "invoice"
@@ -907,6 +927,25 @@ export default function DashboardClient({
           {visitedViews.includes("reports") && (
             <section hidden={currentView !== "reports"}>
               <ReportsClient currencyUnit={currencyUnit} />
+            </section>
+          )}
+
+          {visitedViews.includes("returns") && (
+            <section hidden={currentView !== "returns"}>
+              <ReturnsClient
+                currencyUnit={currencyUnit}
+                onOpenInvoice={(request) => {
+                  setPendingInvoiceOpen({
+                    ...request,
+                    requestId: Date.now(),
+                  });
+                  navigateTo(
+                    request.type === "SALE"
+                      ? "sales-invoices"
+                      : "purchase-invoices"
+                  );
+                }}
+              />
             </section>
           )}
 

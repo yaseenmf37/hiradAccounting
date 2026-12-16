@@ -97,6 +97,94 @@ function authorize(user: Awaited<ReturnType<typeof getCurrentUser>>) {
 }
 
 
+type InvoiceBalanceAggregates = {
+  paidCreditedAmount: bigint;
+  creditedDiscountAmount: bigint;
+  returnsAmount: bigint;
+  pendingCheckAmount: bigint;
+};
+
+const emptyBalanceAggregates: InvoiceBalanceAggregates = {
+  paidCreditedAmount: 0n,
+  creditedDiscountAmount: 0n,
+  returnsAmount: 0n,
+  pendingCheckAmount: 0n,
+};
+
+function toAggregateBigInt(value: unknown): bigint {
+  return value == null ? 0n : BigInt(String(value));
+}
+
+async function fetchInvoiceBalanceAggregates(
+  businessId: string,
+  invoiceIds: string[]
+): Promise<Map<string, InvoiceBalanceAggregates>> {
+  const aggregates = new Map<string, InvoiceBalanceAggregates>();
+  if (invoiceIds.length === 0) return aggregates;
+
+  const [paymentRows, returnRows] = await Promise.all([
+    prisma.$queryRaw<{
+      invoiceId: string;
+      paidCreditedAmount: unknown;
+      creditedDiscountAmount: unknown;
+      pendingCheckAmount: unknown;
+    }[]>`
+      SELECT
+        p."invoiceId" AS "invoiceId",
+        COALESCE(SUM(p."amount") FILTER (
+          WHERE p."status" = 'CONFIRMED'
+            AND p."method" <> 'LEDGER'
+            AND (p."method" <> 'CHECK' OR p."checkClearedAt" IS NOT NULL)
+        ), 0) AS "paidCreditedAmount",
+        COALESCE(SUM(p."discountAmount") FILTER (
+          WHERE p."status" = 'CONFIRMED'
+            AND p."method" <> 'LEDGER'
+            AND (p."method" <> 'CHECK' OR p."checkClearedAt" IS NOT NULL)
+        ), 0) AS "creditedDiscountAmount",
+        COALESCE(SUM(p."amount") FILTER (
+          WHERE p."status" = 'CONFIRMED'
+            AND p."method" = 'CHECK'
+            AND p."checkClearedAt" IS NULL
+        ), 0) AS "pendingCheckAmount"
+      FROM "Payment" p
+      WHERE p."businessId" = ${businessId}
+        AND p."invoiceId" IN (${Prisma.join(invoiceIds)})
+      GROUP BY p."invoiceId"
+    `,
+    prisma.$queryRaw<{ invoiceId: string; returnsAmount: unknown }[]>`
+      SELECT "invoiceId", SUM(amount) AS "returnsAmount"
+      FROM (
+        SELECT "invoiceId", "total" AS amount
+        FROM "SalesReturn"
+        WHERE "businessId" = ${businessId}
+          AND "invoiceId" IN (${Prisma.join(invoiceIds)})
+        UNION ALL
+        SELECT "invoiceId", "total" AS amount
+        FROM "PurchaseReturn"
+        WHERE "businessId" = ${businessId}
+          AND "invoiceId" IN (${Prisma.join(invoiceIds)})
+      ) return_rows
+      GROUP BY "invoiceId"
+    `,
+  ]);
+
+  for (const row of paymentRows) {
+    aggregates.set(row.invoiceId, {
+      paidCreditedAmount: toAggregateBigInt(row.paidCreditedAmount),
+      creditedDiscountAmount: toAggregateBigInt(row.creditedDiscountAmount),
+      returnsAmount: 0n,
+      pendingCheckAmount: toAggregateBigInt(row.pendingCheckAmount),
+    });
+  }
+  for (const row of returnRows) {
+    const current = aggregates.get(row.invoiceId) ?? { ...emptyBalanceAggregates };
+    current.returnsAmount = toAggregateBigInt(row.returnsAmount);
+    aggregates.set(row.invoiceId, current);
+  }
+
+  return aggregates;
+}
+
 function serializeInvoice(invoice: {
   id: string;
   invoiceNumber: string;
@@ -125,7 +213,10 @@ function serializeInvoice(invoice: {
     costOfGoodsSold: bigint;
     product: { name: string; unit: string };
   }[];
-}) {
+}, aggregates?: InvoiceBalanceAggregates) {
+  const netAmount = aggregates
+    ? invoice.total - aggregates.returnsAmount
+    : null;
   return {
     ...invoice,
     subtotal: invoice.subtotal.toString(),
@@ -133,6 +224,18 @@ function serializeInvoice(invoice: {
     discount: invoice.discount.toString(),
     discountPercent: invoice.discountPercent?.toString() ?? null,
     total: invoice.total.toString(),
+    ...(aggregates && netAmount !== null
+      ? {
+          paidCreditedAmount: aggregates.paidCreditedAmount.toString(),
+          creditedDiscountAmount: aggregates.creditedDiscountAmount.toString(),
+          returnsAmount: aggregates.returnsAmount.toString(),
+          netAmount: netAmount.toString(),
+          balanceDue: (
+            netAmount - aggregates.paidCreditedAmount - aggregates.creditedDiscountAmount
+          ).toString(),
+          pendingCheckAmount: aggregates.pendingCheckAmount.toString(),
+        }
+      : {}),
     items: invoice.items.map((item) => ({
       ...item,
       quantity: item.quantity.toString(),
@@ -144,11 +247,19 @@ function serializeInvoice(invoice: {
 }
 
 function logStep(stage: string, data?: Record<string, unknown>) {
+  if (process.env.NODE_ENV === "production") return;
   console.log(`[CREATE_INVOICE][${stage}]`, JSON.stringify(data ?? {}));
 }
 
 function logError(stage: string, error: unknown, context?: Record<string, unknown>) {
   const err = error as Error & { code?: string; meta?: Record<string, unknown> };
+  if (process.env.NODE_ENV === "production") {
+    console.error(`[CREATE_INVOICE][${stage}][ERROR]`, JSON.stringify({
+      name: err?.name ?? "Unknown",
+      code: err?.code ?? undefined,
+    }));
+    return;
+  }
   console.error(`[CREATE_INVOICE][${stage}][ERROR]`, JSON.stringify({
     ...context,
     name: err?.name ?? "Unknown",
@@ -160,6 +271,7 @@ function logError(stage: string, error: unknown, context?: Record<string, unknow
 }
 
 function safeLogStock(stage: string, productId: string, expected: Prisma.Decimal, actual: Prisma.Decimal) {
+  if (process.env.NODE_ENV === "production") return;
   console.log(`[CREATE_INVOICE][${stage}]`, JSON.stringify({
     productId,
     expectedStock: expected.toString(),
@@ -288,7 +400,7 @@ export async function GET(request: NextRequest) {
         WITH paid AS (
           SELECT
             p."invoiceId",
-            SUM(p."amount") FILTER (
+            SUM(p."amount" + p."discountAmount") FILTER (
               WHERE p."status" = 'CONFIRMED'
                 AND p."method" <> 'LEDGER'
                 AND (p."method" <> 'CHECK' OR p."checkClearedAt" IS NOT NULL)
@@ -353,10 +465,16 @@ export async function GET(request: NextRequest) {
           })
         : [];
       const invoicesById = new Map(pageRows.map((invoice) => [invoice.id, invoice]));
+      const balanceAggregates = await fetchInvoiceBalanceAggregates(
+        auth.businessId,
+        pageIds
+      );
       return NextResponse.json({
         invoices: pageIds.flatMap((id) => {
           const invoice = invoicesById.get(id);
-          return invoice ? [serializeInvoice(invoice)] : [];
+          return invoice
+            ? [serializeInvoice(invoice, balanceAggregates.get(id) ?? emptyBalanceAggregates)]
+            : [];
         }),
         total: Number(countRows[0]?.total ?? 0n),
         nextCursor: hasMore ? pageIds.at(-1) ?? null : null,
@@ -383,9 +501,15 @@ export async function GET(request: NextRequest) {
       prisma.invoice.count({ where }),
     ]);
     const page = getCursorPage(rows, pagination.limit);
+    const balanceAggregates = await fetchInvoiceBalanceAggregates(
+      auth.businessId,
+      page.items.map((invoice) => invoice.id)
+    );
 
     return NextResponse.json({
-      invoices: page.items.map(serializeInvoice),
+      invoices: page.items.map((invoice) =>
+        serializeInvoice(invoice, balanceAggregates.get(invoice.id) ?? emptyBalanceAggregates)
+      ),
       total,
       nextCursor: page.nextCursor,
     });

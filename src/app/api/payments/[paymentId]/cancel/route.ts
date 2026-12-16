@@ -40,6 +40,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
         select: {
           id: true,
           status: true,
+          paymentGroupId: true,
         },
       });
 
@@ -49,6 +50,31 @@ export async function POST(request: NextRequest, context: RouteContext) {
 
       if (payment.status !== PaymentStatus.CONFIRMED) {
         throw new Error("PAYMENT_ALREADY_CANCELLED");
+      }
+
+      if (payment.paymentGroupId) {
+        const updatedGroup = await tx.payment.updateMany({
+          where: {
+            paymentGroupId: payment.paymentGroupId,
+            businessId: user.business!.id,
+            status: PaymentStatus.CONFIRMED,
+          },
+          data: {
+            status: PaymentStatus.CANCELLED,
+            cancelledAt: new Date(),
+            cancelReason: parsed.data.reason,
+          },
+        });
+        if (updatedGroup.count === 0) {
+          throw new Error("PAYMENT_ALREADY_CANCELLED");
+        }
+        const groupResult = await tx.payment.findFirstOrThrow({
+          where: {
+            id: paymentId,
+            businessId: user.business!.id,
+          },
+        });
+        return { payment: groupResult, cancelledCount: updatedGroup.count };
       }
 
       const updated = await tx.payment.updateMany({
@@ -76,15 +102,21 @@ export async function POST(request: NextRequest, context: RouteContext) {
       });
     });
 
+    const cancelledPayment = "cancelledCount" in result ? result.payment : result;
+    const cancelledCount = "cancelledCount" in result ? result.cancelledCount : 1;
+
     return NextResponse.json({
       message: "تراکنش با موفقیت لغو شد.",
+      cancelledCount,
       payment: {
-        ...result,
-        amount: result.amount.toString(),
-        paidAt: result.paidAt.toISOString(),
-        createdAt: result.createdAt.toISOString(),
-        updatedAt: result.updatedAt.toISOString(),
-        cancelledAt: result.cancelledAt?.toISOString() ?? null,
+        ...cancelledPayment,
+        amount: cancelledPayment.amount.toString(),
+        discountAmount: (cancelledPayment.discountAmount ?? 0n).toString(),
+        paymentGroupId: cancelledPayment.paymentGroupId ?? null,
+        paidAt: cancelledPayment.paidAt.toISOString(),
+        createdAt: cancelledPayment.createdAt.toISOString(),
+        updatedAt: cancelledPayment.updatedAt.toISOString(),
+        cancelledAt: cancelledPayment.cancelledAt?.toISOString() ?? null,
       },
     });
   } catch (error) {

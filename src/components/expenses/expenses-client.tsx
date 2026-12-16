@@ -330,7 +330,11 @@ export default function ExpensesClient({
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadExpenses(controller.signal);
+    void Promise.resolve().then(() => {
+      if (!controller.signal.aborted) {
+        return loadExpenses(controller.signal);
+      }
+    });
     return () => controller.abort();
   }, [loadExpenses]);
 

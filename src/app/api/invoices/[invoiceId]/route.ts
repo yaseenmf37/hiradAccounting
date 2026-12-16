@@ -100,6 +100,13 @@ function authorize(user: Awaited<ReturnType<typeof getCurrentUser>>) {
 }
 
 
+type InvoiceBalanceAggregates = {
+  paidCreditedAmount: bigint;
+  creditedDiscountAmount: bigint;
+  returnsAmount: bigint;
+  pendingCheckAmount: bigint;
+};
+
 function serializeInvoice(invoice: {
   id: string;
   invoiceNumber: string;
@@ -126,8 +133,11 @@ function serializeInvoice(invoice: {
   };
   payments?: {
     allocationBatchId?: string | null;
+    paymentGroupId?: string | null;
+    paymentGroupOrder?: number | null;
     method: string;
     amount: bigint;
+    discountAmount?: bigint;
     description: string | null;
     status?: string;
     checkNumber?: string | null;
@@ -203,17 +213,34 @@ function serializeInvoice(invoice: {
       destinationDetails: string | null;
     }[];
   }[];
-}) {
+}, aggregates?: InvoiceBalanceAggregates) {
+  const netAmount = aggregates
+    ? invoice.total - aggregates.returnsAmount
+    : null;
   return {
     ...invoice,
     subtotal: invoice.subtotal.toString(),
     extraCosts: invoice.extraCosts.toString(),
     discount: invoice.discount.toString(),
     total: invoice.total.toString(),
+    ...(aggregates && netAmount !== null
+      ? {
+          paidCreditedAmount: aggregates.paidCreditedAmount.toString(),
+          creditedDiscountAmount: aggregates.creditedDiscountAmount.toString(),
+          returnsAmount: aggregates.returnsAmount.toString(),
+          netAmount: netAmount.toString(),
+          balanceDue: (
+            netAmount - aggregates.paidCreditedAmount - aggregates.creditedDiscountAmount
+          ).toString(),
+          pendingCheckAmount: aggregates.pendingCheckAmount.toString(),
+        }
+      : {}),
     costingRecordedAt: invoice.costingRecordedAt?.toISOString() ?? null,
     payments: invoice.payments?.map((payment) => ({
       ...payment,
       amount: payment.amount.toString(),
+      discountAmount: (payment.discountAmount ?? 0n).toString(),
+      paymentGroupId: payment.paymentGroupId ?? null,
       checkIssuedAt: payment.checkIssuedAt?.toISOString() ?? null,
       checkDueAt: payment.checkDueAt?.toISOString() ?? null,
       checkClearedAt: payment.checkClearedAt?.toISOString() ?? null,
@@ -295,13 +322,19 @@ export async function GET(
         payments: {
           where: { status: { in: ["CONFIRMED", "PENDING"] } },
           select: {
-            method: true, amount: true, description: true, status: true,
+            method: true, amount: true, discountAmount: true, description: true, status: true,
             checkNumber: true, checkIssuedAt: true, checkDueAt: true,
             checkClearedAt: true,
             payableTo: true, destinationDetails: true,
             allocationBatchId: true,
+            paymentGroupId: true,
+            paymentGroupOrder: true,
           },
-          orderBy: { paidAt: "asc" },
+          orderBy: [
+            { paidAt: "asc" },
+            { paymentGroupOrder: "asc" },
+            { id: "asc" },
+          ],
         },
         purchaseReturns: {
           orderBy: { createdAt: "desc" },
@@ -422,8 +455,44 @@ export async function GET(
       })),
     };
 
+    const balanceAggregates: InvoiceBalanceAggregates = {
+      paidCreditedAmount: invoice.payments.reduce(
+        (sum, payment) =>
+          payment.status === "CONFIRMED" &&
+          payment.method !== "LEDGER" &&
+          (payment.method !== "CHECK" || payment.checkClearedAt)
+            ? sum + payment.amount
+            : sum,
+        0n
+      ),
+      pendingCheckAmount: invoice.payments.reduce(
+        (sum, payment) =>
+          payment.status === "CONFIRMED" &&
+          payment.method === "CHECK" &&
+          !payment.checkClearedAt
+            ? sum + payment.amount
+            : sum,
+        0n
+      ),
+      creditedDiscountAmount: invoice.payments.reduce(
+        (sum, payment) =>
+          payment.status === "CONFIRMED" &&
+          payment.method !== "LEDGER" &&
+          (payment.method !== "CHECK" || payment.checkClearedAt)
+            ? sum + (payment.discountAmount ?? 0n)
+            : sum,
+        0n
+      ),
+      returnsAmount:
+        invoice.purchaseReturns.reduce(
+          (sum, purchaseReturn) => sum + purchaseReturn.total,
+          0n
+        ) +
+        salesReturnRows.reduce((sum, salesReturn) => sum + salesReturn.total, 0n),
+    };
+
     return NextResponse.json({
-      invoice: serializeInvoice(invoiceWithSalesReturns),
+      invoice: serializeInvoice(invoiceWithSalesReturns, balanceAggregates),
     });
   } catch (error) {
     console.error("Get invoice error:", error);
@@ -480,6 +549,7 @@ export async function PATCH(
             select: {
               id: true,
               amount: true,
+              discountAmount: true,
               method: true,
               status: true,
               allocationBatchId: true,
@@ -690,6 +760,13 @@ export async function PATCH(
           throw new Error("TOTAL_BELOW_CONFIRMED_PAYMENTS");
         }
         if (existing.payments.some((payment) => payment.status !== "CONFIRMED")) {
+          throw new Error("INVOICE_PAYMENT_STATE_UNSAFE");
+        }
+        if (
+          existing.payments.some(
+            (payment) => (payment.discountAmount ?? 0n) > 0n,
+          )
+        ) {
           throw new Error("INVOICE_PAYMENT_STATE_UNSAFE");
         }
         if (existing.payments.some((payment) => payment.checkClearedAt !== null)) {

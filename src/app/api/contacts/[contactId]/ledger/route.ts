@@ -280,6 +280,40 @@ if (
       WHERE p."businessId" = ${businessId}
         AND p."contactId" = ${contactId}
         AND p."status" = ${PaymentStatus.CONFIRMED}::"PaymentStatus"
+
+      UNION ALL
+
+      SELECT
+        CONCAT(p."id", ':discount'),
+        'PAYMENT_DISCOUNT'::text AS "kind",
+        CASE WHEN p."method" = 'CHECK' AND p."checkClearedAt" IS NOT NULL
+          THEN p."checkClearedAt" ELSE p."paidAt" END AS "date",
+        'تخفیف پرداخت'::text AS "title",
+        COALESCE(sr."returnNumber", i."invoiceNumber") AS "reference",
+        'CREDIT'::text AS "direction",
+        p."discountAmount" AS "amount",
+        p."description" AS "description",
+        p."method"::text AS "paymentMethod",
+        p."trackingNumber" AS "trackingNumber",
+        COALESCE(p."invoiceId", sr."invoiceId") AS "invoiceId",
+        p."checkNumber" AS "checkNumber",
+        p."checkIssuedAt" AS "checkIssuedAt",
+        p."checkDueAt" AS "checkDueAt",
+        p."payableTo" AS "payableTo",
+        p."destinationDetails" AS "destinationDetails",
+        p."checkClearedAt" AS "checkClearedAt",
+        -p."discountAmount" AS "signedAmount"
+      FROM "Payment" p
+      LEFT JOIN "Invoice" i ON i."id" = p."invoiceId"
+      LEFT JOIN "SalesReturn" sr
+        ON sr."id" = p."salesReturnId" AND sr."businessId" = p."businessId"
+      WHERE p."businessId" = ${businessId}
+        AND p."contactId" = ${contactId}
+        AND p."status" = ${PaymentStatus.CONFIRMED}::"PaymentStatus"
+        AND p."type" = 'RECEIPT'
+        AND p."method" <> 'LEDGER'
+        AND (p."method" <> 'CHECK' OR p."checkClearedAt" IS NOT NULL)
+        AND p."discountAmount" > 0
     `;
 
     const summaryQuery = Prisma.sql`
@@ -315,7 +349,7 @@ if (
 
     type LedgerRow = {
       id: string;
-      kind: "INVOICE" | "PURCHASE_RETURN" | "SALES_RETURN" | "PAYMENT";
+      kind: "INVOICE" | "PURCHASE_RETURN" | "SALES_RETURN" | "PAYMENT" | "PAYMENT_DISCOUNT";
       date: Date;
       title: string;
       reference: string | null;

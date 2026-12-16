@@ -157,17 +157,9 @@ function formatQuantityAmount(value: string) {
   const [whole = "0", fraction = ""] = normalized.split(".");
   const thousandths =
     BigInt(whole || "0") * 1000n + BigInt(fraction.padEnd(3, "0").slice(0, 3) || "0");
-  const wholePart = (thousandths / 1000n).toLocaleString("fa-IR");
-  const fractionalPart = (thousandths % 1000n)
-    .toString()
-    .padStart(3, "0")
-    .replace(/0+$/, "");
+  const rounded = (thousandths + 500n) / 1000n;
 
-  return `${negative ? "−" : ""}${wholePart}${
-    fractionalPart
-      ? `.${fractionalPart.replace(/\d/g, (digit) => "۰۱۲۳۴۵۶۷۸۹"[Number(digit)])}`
-      : ""
-  }`;
+  return `${negative && rounded !== 0n ? "−" : ""}${rounded.toLocaleString("fa-IR")}`;
 }
 
 function formatAmount(amount: string, unit: CurrencyUnit) {
@@ -469,14 +461,17 @@ export default function ReportsClient({ currencyUnit }: Props) {
   }, [fromDate, toDate]);
 
   useEffect(() => {
-    loadReports();
+    void Promise.resolve().then(loadReports);
   }, [loadReports]);
 
   const unit = data?.currencyUnit ?? currencyUnit;
 
   const toDisplayNumber = (amount: string): number => {
     const value = BigInt(amount);
-    return unit === "TOMAN" ? Number(value / 10n) : Number(value);
+    if (unit === "RIAL") return Number(value);
+    const absolute = value < 0n ? -value : value;
+    const rounded = (absolute + 5n) / 10n;
+    return Number(value < 0n ? -rounded : rounded);
   };
 
   const chartData =

@@ -26,6 +26,9 @@ type ReturnItemRow = {
   inventoryCost: bigint;
   productName: string;
   productUnit: string;
+  snapshotName: string | null;
+  snapshotSku: string | null;
+  snapshotUnitPrice: bigint | null;
 };
 type ReturnPaymentRow = {
   method: string;
@@ -136,6 +139,8 @@ async function findExistingReturn(
   const items = await client.$queryRaw<(ReturnItemRow & { salesReturnId: string })[]>`
     SELECT item."id", item."salesReturnId", item."invoiceItemId", item."productId",
       item."quantity", item."amount", item."inventoryCost",
+      item."productName" AS "snapshotName", item."productSku" AS "snapshotSku",
+      item."unitPrice" AS "snapshotUnitPrice",
       product."name" AS "productName", product."unit" AS "productUnit"
     FROM "SalesReturnItem" item
     JOIN "Product" product
@@ -172,7 +177,10 @@ async function findExistingReturn(
       quantity: item.quantity.toString(),
       amount: item.amount.toString(),
       inventoryCost: item.inventoryCost.toString(),
-      product: { name: item.productName, unit: item.productUnit },
+      productName: item.snapshotName ?? item.productName,
+      productSku: item.snapshotSku ?? null,
+      unitPrice: item.snapshotUnitPrice?.toString() ?? null,
+      product: { name: item.snapshotName ?? item.productName, unit: item.productUnit },
     })),
     payments: payments.filter((payment) => payment.salesReturnId === row.id).map((payment) => ({
       method: payment.method,
@@ -188,11 +196,19 @@ async function findExistingReturn(
 }
 
 function logStep(stage: string, data?: Record<string, unknown>) {
+  if (process.env.NODE_ENV === "production") return;
   console.log(`[SALES_RETURN][${stage}]`, JSON.stringify(data ?? {}));
 }
 
 function logError(stage: string, error: unknown, context?: Record<string, unknown>) {
   const err = error as Error & { code?: string; meta?: Record<string, unknown> };
+  if (process.env.NODE_ENV === "production") {
+    console.error(`[SALES_RETURN][${stage}][ERROR]`, JSON.stringify({
+      name: err?.name ?? "Unknown",
+      code: err?.code ?? undefined,
+    }));
+    return;
+  }
   console.error(`[SALES_RETURN][${stage}][ERROR]`, JSON.stringify({
     ...context,
     name: err?.name ?? "Unknown",
@@ -341,11 +357,12 @@ export async function POST(request: Request, context: RouteContext) {
         costedQuantity: Prisma.Decimal;
         costOfGoodsSold: bigint;
         productName: string;
+        productSku: string | null;
         productUnit: string;
       }[]>`
         SELECT item."id", item."productId", item."quantity", item."unitPrice", item."total",
           item."costedQuantity", item."costOfGoodsSold",
-          product."name" AS "productName", product."unit" AS "productUnit"
+          product."name" AS "productName", product."sku" AS "productSku", product."unit" AS "productUnit"
         FROM "InvoiceItem" item
         JOIN "Product" product
           ON product."id" = item."productId" AND product."businessId" = ${businessId}
@@ -409,9 +426,11 @@ export async function POST(request: Request, context: RouteContext) {
         invoiceItemId: string;
         productId: string;
         productName: string;
+        productSku: string | null;
         productUnit: string;
         quantity: Prisma.Decimal;
         amount: bigint;
+        unitPrice: bigint;
         inventoryCost: bigint;
       }[] = [];
       let total = 0n;
@@ -479,9 +498,13 @@ export async function POST(request: Request, context: RouteContext) {
           invoiceItemId: itemId,
           productId: original.item.productId,
           productName: original.item.productName,
+          productSku: original.item.productSku,
           productUnit: original.item.productUnit,
           quantity,
           amount,
+          unitPrice:
+            requestedUnitPrice ??
+            prorateAmount(amount, new Prisma.Decimal(1), quantity),
           inventoryCost,
         });
         total += amount;
@@ -548,10 +571,11 @@ export async function POST(request: Request, context: RouteContext) {
         await tx.$executeRaw`
           INSERT INTO "SalesReturnItem"
             ("id", "businessId", "invoiceId", "salesReturnId", "invoiceItemId",
-             "productId", "quantity", "amount", "inventoryCost")
+             "productId", "quantity", "amount", "inventoryCost",
+             "productName", "productSku", "unitPrice")
           VALUES (${itemId}, ${businessId}, ${invoiceId}, ${returnId},
             ${line.invoiceItemId}, ${line.productId}, ${line.quantity}, ${line.amount},
-            ${line.inventoryCost})
+            ${line.inventoryCost}, ${line.productName}, ${line.productSku}, ${line.unitPrice})
         `;
 
         const movementRows = await tx.$queryRaw<{
@@ -579,7 +603,10 @@ export async function POST(request: Request, context: RouteContext) {
           productId: line.productId,
           quantity: line.quantity.toString(),
           amount: line.amount.toString(),
+          unitPrice: line.unitPrice.toString(),
           inventoryCost: line.inventoryCost.toString(),
+          productName: line.productName,
+          productSku: line.productSku,
           product: { name: line.productName, unit: line.productUnit },
         });
       }

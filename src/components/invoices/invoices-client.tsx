@@ -53,6 +53,11 @@ type Props = {
   userId: string;
   businessId: string;
   quickAction?: QuickAction | null;
+  pendingOpenInvoice?: {
+    id: string;
+    type: InvoiceType;
+    requestId: number;
+  } | null;
 };
 
 type Product = {
@@ -181,6 +186,11 @@ type Invoice = {
   contactNameSnapshot?: string | null;
   contactPhoneSnapshot?: string | null;
   contactAddressSnapshot?: string | null;
+  paidCreditedAmount?: string;
+  returnsAmount?: string;
+  netAmount?: string;
+  balanceDue?: string;
+  pendingCheckAmount?: string;
   items: InvoiceItem[];
 };
 
@@ -235,7 +245,7 @@ const emptyItem = (): FormItem => ({
 });
 
 function formatDiscountPercent(value: string) {
-  return `${new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 2 }).format(Number(value))}٪`;
+  return `${new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 1 }).format(Number(value))}٪`;
 }
 
 function historicalUnitCost(item: InvoiceItem) {
@@ -345,7 +355,7 @@ function lineAmount(quantity: string, unitPrice: string, unit: CurrencyUnit) {
 
 const moneyFormat = new Intl.NumberFormat("fa-IR");
 const quantityFormat = new Intl.NumberFormat("fa-IR", {
-  maximumFractionDigits: 3,
+  maximumFractionDigits: 0,
 });
 
 import { formatCurrency, getCurrencyLabel } from "@/lib/currency";
@@ -375,6 +385,20 @@ function statusClass(status: InvoiceStatus) {
     ISSUED: "bg-green-500/10 text-green-400",
     CANCELLED: "bg-red-500/10 text-red-400",
   }[status];
+}
+
+function settlementBadge(invoice: Invoice) {
+  if (invoice.status !== "ISSUED") return null;
+  if (invoice.balanceDue === undefined || invoice.paidCreditedAmount === undefined) return null;
+  const balanceDue = BigInt(invoice.balanceDue);
+  const paidCredited = BigInt(invoice.paidCreditedAmount);
+  if (balanceDue <= 0n) {
+    return { label: "تسویه‌شده", className: "bg-emerald-500/10 text-emerald-400" };
+  }
+  if (paidCredited > 0n) {
+    return { label: "تسویه جزئی", className: "bg-amber-500/10 text-amber-300" };
+  }
+  return { label: "دارای مانده", className: "bg-rose-500/10 text-rose-300" };
 }
 
 function invoiceFromOutbox(
@@ -428,6 +452,7 @@ export default function InvoicesClient({
   currencyUnit,
   initialType,
   quickAction,
+  pendingOpenInvoice,
   userId,
   businessId,
 }: Props) {
@@ -465,6 +490,7 @@ export default function InvoicesClient({
   const returnRequestRef = useRef<{ key: string; body: string } | null>(null);
   const createInvoiceRequestRef = useRef<{ key: string; body: string } | null>(null);
   const handledQuickActionRef = useRef<number | null>(null);
+  const handledPendingOpenRef = useRef<number | null>(null);
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
 
   const [contactId, setContactId] = useState("");
@@ -1570,6 +1596,15 @@ const detailNetProfit = detailInvoice
     }
   };
 
+  useEffect(() => {
+    if (!pendingOpenInvoice) return;
+    if (pendingOpenInvoice.type !== initialType) return;
+    if (handledPendingOpenRef.current === pendingOpenInvoice.requestId) return;
+    handledPendingOpenRef.current = pendingOpenInvoice.requestId;
+    void showDetails({ id: pendingOpenInvoice.id } as Invoice);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingOpenInvoice, initialType]);
+
   const remainingReturnQuantity = (invoice: Invoice, invoiceItemId: string) => {
     const item = invoice.items.find((entry) => entry.id === invoiceItemId);
     if (!item) return 0n;
@@ -1905,7 +1940,20 @@ const detailNetProfit = detailInvoice
                       {formatInvoiceDate(invoice.invoiceDate ?? invoice.createdAt)}
                     </td>
                     <td className="px-5 py-4 font-semibold text-white">
-                      {formatMoney(invoice.total, currencyUnit)}
+                      {formatMoney(invoice.netAmount ?? invoice.total, currencyUnit)}
+                      {invoice.returnsAmount !== undefined && BigInt(invoice.returnsAmount) > 0n && (
+                        <span className="mt-1 block text-xs font-normal text-violet-300" dir="rtl">
+                          کسر مرجوعی: −{formatMoney(invoice.returnsAmount, currencyUnit)}
+                        </span>
+                      )}
+                      {invoice.status === "ISSUED" &&
+                        invoice.balanceDue !== undefined &&
+                        invoice.netAmount !== undefined &&
+                        invoice.balanceDue !== invoice.netAmount && (
+                          <span className="mt-1 block text-xs font-normal text-slate-400" dir="rtl">
+                            مانده قابل پرداخت: {formatMoney(invoice.balanceDue, currencyUnit)}
+                          </span>
+                        )}
                     </td>
                     <td className="px-5 py-4">
                       <span className={`rounded-lg px-3 py-1.5 text-xs ${statusClass(invoice.status)}`}>
@@ -1919,6 +1967,24 @@ const detailNetProfit = detailInvoice
                                 : "در حال تأیید"
                           : statusLabel(invoice.status)}
                       </span>
+                      {settlementBadge(invoice) && (
+                        <span className={`mt-2 block w-fit rounded-lg px-3 py-1.5 text-xs ${settlementBadge(invoice)!.className}`}>
+                          {settlementBadge(invoice)!.label}
+                        </span>
+                      )}
+                      {invoice.pendingCheckAmount !== undefined && BigInt(invoice.pendingCheckAmount) > 0n && (
+                        <span
+                          className="mt-2 block w-fit rounded-lg bg-amber-500/10 px-3 py-1.5 text-xs text-amber-300"
+                          title={`چک در انتظار وصول: ${formatMoney(invoice.pendingCheckAmount, currencyUnit)}`}
+                        >
+                          چک در انتظار وصول
+                        </span>
+                      )}
+                      {invoice.returnsAmount !== undefined && BigInt(invoice.returnsAmount) > 0n && (
+                        <span className="mt-2 block w-fit rounded-lg bg-violet-500/10 px-3 py-1.5 text-xs text-violet-300">
+                          دارای مرجوعی
+                        </span>
+                      )}
                       {invoice.offlineSyncError && (
                         <p className="mt-2 max-w-56 text-xs text-red-300" role="alert">
                           {invoice.offlineSyncError}
@@ -2708,10 +2774,32 @@ const detailNetProfit = detailInvoice
                     )}
                   </>
                 )}
+                {detailInvoice.returnsAmount !== undefined && BigInt(detailInvoice.returnsAmount) > 0n && (
+                  <>
+                    <div className="flex justify-between text-slate-400">
+                      <span>مبلغ اولیه فاکتور</span>
+                      <span>{formatMoney(detailInvoice.total, currencyUnit)}</span>
+                    </div>
+                    <div className="flex justify-between text-violet-300">
+                      <span>کسر مرجوعی</span>
+                      <span>−{formatMoney(detailInvoice.returnsAmount, currencyUnit)}</span>
+                    </div>
+                  </>
+                )}
                 <div className="flex justify-between border-t border-[#263341] pt-3 font-bold text-white">
                   <span>مبلغ نهایی</span>
-                  <span className="text-green-400">{formatMoney(detailInvoice.total, currencyUnit)}</span>
+                  <span className="text-green-400">{formatMoney(detailInvoice.netAmount ?? detailInvoice.total, currencyUnit)}</span>
                 </div>
+                {detailInvoice.type === "SALE" &&
+                  detailInvoice.status === "ISSUED" &&
+                  detailInvoice.balanceDue !== undefined && (
+                    <div className="flex justify-between border-t border-[#263341] pt-3 font-bold">
+                      <span className="text-slate-300">مانده همین فاکتور</span>
+                      <span className={BigInt(detailInvoice.balanceDue) > 0n ? "text-amber-300" : "text-green-400"}>
+                        {formatMoney(detailInvoice.balanceDue, currencyUnit)}
+                      </span>
+                    </div>
+                  )}
               </div>
 
               {detailInvoice.description && (

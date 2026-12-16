@@ -58,7 +58,15 @@ function createInvoice(
       phone: "09120000000",
       address: "نشانی نمونه",
     },
-    business: { name: "فروشگاه آزمایشی", phone: "02100000000" },
+    business: {
+      name: "فروشگاه آزمایشی",
+      phone: "02100000000",
+      owner: {
+        fullName: "فروشگاه آزمایشی",
+        phone: "02100000000",
+        phone2: null,
+      },
+    },
     items,
   };
 }
@@ -74,6 +82,7 @@ const scenarios = [
     expectedWords: "چهار میلیون و پانصد هزار تومان",
     expectedTitle: "فاکتور فروش",
     expectedSeller: "فروشگاه آزمایشی",
+    expectedSellerPhone: "02100000000",
     expectedCustomer: "طرف حساب آزمایشی",
   },
   {
@@ -86,6 +95,7 @@ const scenarios = [
     expectedWords: "سی و پنج میلیون تومان",
     expectedTitle: "فاکتور خرید",
     expectedSeller: "طرف حساب آزمایشی",
+    expectedSellerPhone: "09120000000",
     expectedCustomer: "فروشگاه آزمایشی",
   },
   {
@@ -98,6 +108,7 @@ const scenarios = [
     expectedWords: "سی و هشت میلیون تومان",
     expectedTitle: "فاکتور فروش",
     expectedSeller: "فروشگاه آزمایشی",
+    expectedSellerPhone: "02100000000",
     expectedCustomer: "طرف حساب آزمایشی",
   },
 ];
@@ -126,10 +137,19 @@ function assertInvoiceMarkup(scenario, markup) {
     /class="print-invoice-header-column print-invoice-brand"><strong>فروشگاه آزمایشی<\/strong>/,
     "store name must be centered in the print header",
   );
-  assert.match(markup, /شماره تماس فروشنده/);
-  assert.match(markup, new RegExp(`نام فروشنده: ${scenario.expectedSeller}`));
-  assert.match(markup, new RegExp(`نام مشتری: ${scenario.expectedCustomer}`));
-  assert.equal(markup.includes("آدرس مشتری"), scenario.type === "SALE");
+  assert.ok(
+    markup.includes(
+      `<p class="whitespace-nowrap">${scenario.expectedSeller} ${scenario.expectedSellerPhone}</p>`,
+    ),
+    "seller name and phone must be shown together in the seller column",
+  );
+  assert.match(markup, new RegExp(`نام خریدار: ${scenario.expectedCustomer}`));
+  assert.match(
+    markup,
+    new RegExp(
+      `آدرس خریدار: ${scenario.type === "SALE" ? "نشانی نمونه" : "-"}`,
+    ),
+  );
   assert.match(markup, /شماره تماس خریدار/);
   assert.match(markup, /شماره فاکتور/);
   assert.match(markup, /تاریخ فاکتور/);
@@ -242,8 +262,8 @@ test("an empty invoice shows a zero item count and keeps the fixed row height", 
   assert.equal(countMatches(markup, /class="print-invoice-empty-row"/g), 35);
 });
 
-test("printed amount words express fractional Rial values only in Toman", () => {
+test("printed amount words express Rial values rounded to whole Toman", () => {
   const markup = renderInvoice(createInvoice("SALE", 0, 0, 15));
-  assert.match(markup, /یک و پنج دهم تومان/);
+  assert.match(markup, /دو تومان/);
   assert.doesNotMatch(markup, /ریال/);
 });

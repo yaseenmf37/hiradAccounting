@@ -3,6 +3,7 @@ import { z } from "zod";
 import { PaymentMethod, PaymentStatus, Prisma } from "@prisma/client";
 import { getCurrentUser } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { getCreditedPaymentAmount } from "@/lib/payment-allocation";
 
 type RouteContext = {
   params: Promise<{ paymentId: string }>;
@@ -28,6 +29,8 @@ export async function POST(request: NextRequest, context: RouteContext) {
 
     const { paymentId } = await context.params;
     const checkClearedAt = new Date(`${parsed.data.checkClearedAt}T00:00:00.000Z`);
+    let clearedCount = 1;
+    let clearedGroupId: string | null = null;
     await prisma.$transaction(async (tx) => {
       const payment = await tx.payment.findFirst({
         where: { id: paymentId, businessId },
@@ -35,6 +38,8 @@ export async function POST(request: NextRequest, context: RouteContext) {
           method: true,
           status: true,
           amount: true,
+          discountAmount: true,
+          paymentGroupId: true,
           invoiceId: true,
           checkIssuedAt: true,
           checkClearedAt: true,
@@ -45,7 +50,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
               purchaseReturns: { select: { total: true } },
               payments: {
                 where: { status: PaymentStatus.CONFIRMED },
-                select: { id: true, amount: true, method: true, checkClearedAt: true },
+                select: { id: true, amount: true, discountAmount: true, method: true, checkClearedAt: true },
               },
             },
           },
@@ -61,20 +66,90 @@ export async function POST(request: NextRequest, context: RouteContext) {
         throw new Error("CLEAR_DATE_BEFORE_ISSUE");
       }
 
+      if (payment.paymentGroupId) {
+        const siblings = await tx.payment.findMany({
+          where: {
+            paymentGroupId: payment.paymentGroupId,
+            businessId,
+            method: PaymentMethod.CHECK,
+          },
+          select: {
+            id: true,
+            status: true,
+            amount: true,
+            discountAmount: true,
+            checkClearedAt: true,
+            invoiceId: true,
+            invoice: {
+              select: {
+                total: true,
+                salesReturns: { select: { total: true } },
+                purchaseReturns: { select: { total: true } },
+                payments: {
+                  where: { status: PaymentStatus.CONFIRMED },
+                  select: { id: true, amount: true, discountAmount: true, method: true, checkClearedAt: true },
+                },
+              },
+            },
+          },
+        });
+        const pendingSiblings = siblings.filter(
+          (sibling) =>
+            sibling.status === PaymentStatus.CONFIRMED && !sibling.checkClearedAt,
+        );
+        if (pendingSiblings.length === 0) throw new Error("CHECK_ALREADY_CLEARED");
+
+        for (const sibling of pendingSiblings) {
+          if (!sibling.invoiceId || !sibling.invoice) continue;
+          const alreadyPaid = sibling.invoice.payments.reduce(
+            (sum, item) =>
+              item.id === sibling.id ? sum : sum + getCreditedPaymentAmount(item),
+            0n,
+          );
+          const returnedAmount = [
+            ...sibling.invoice.salesReturns,
+            ...sibling.invoice.purchaseReturns,
+          ].reduce((sum, item) => sum + item.total, 0n);
+          if (
+            alreadyPaid +
+              sibling.amount +
+              sibling.discountAmount +
+              returnedAmount >
+            sibling.invoice.total
+          ) {
+            throw new Error("CHECK_EXCEEDS_BALANCE");
+          }
+        }
+
+        const updatedGroup = await tx.payment.updateMany({
+          where: {
+            paymentGroupId: payment.paymentGroupId,
+            businessId,
+            method: PaymentMethod.CHECK,
+            status: PaymentStatus.CONFIRMED,
+            checkClearedAt: null,
+          },
+          data: { checkClearedAt },
+        });
+        if (updatedGroup.count !== pendingSiblings.length) {
+          throw new Error("CHECK_ALREADY_CLEARED");
+        }
+        clearedCount = updatedGroup.count;
+        clearedGroupId = payment.paymentGroupId;
+        return;
+      }
+
       if (payment.invoiceId && payment.invoice) {
         const alreadyPaid = payment.invoice.payments.reduce(
-          (sum, item) => item.id === paymentId ||
-            item.method === PaymentMethod.LEDGER ||
-            (item.method === PaymentMethod.CHECK && item.checkClearedAt === null)
-            ? sum
-            : sum + item.amount,
+          (sum, item) =>
+            item.id === paymentId ? sum : sum + getCreditedPaymentAmount(item),
           0n,
         );
         const returnedAmount = [
           ...payment.invoice.salesReturns,
           ...payment.invoice.purchaseReturns,
         ].reduce((sum, item) => sum + item.total, 0n);
-        if (alreadyPaid + payment.amount + returnedAmount > payment.invoice.total) {
+        if (alreadyPaid + payment.amount + payment.discountAmount + returnedAmount > payment.invoice.total) {
           throw new Error("CHECK_EXCEEDS_BALANCE");
         }
       }
@@ -92,7 +167,10 @@ export async function POST(request: NextRequest, context: RouteContext) {
       if (updated.count !== 1) throw new Error("CHECK_ALREADY_CLEARED");
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
-    return NextResponse.json({ checkClearedAt: checkClearedAt.toISOString() });
+    return NextResponse.json({
+      checkClearedAt: checkClearedAt.toISOString(),
+      ...(clearedGroupId ? { paymentGroupId: clearedGroupId, clearedCount } : {}),
+    });
   } catch (error) {
     if (error instanceof Error) {
       const errors: Record<string, { message: string; status: number }> = {

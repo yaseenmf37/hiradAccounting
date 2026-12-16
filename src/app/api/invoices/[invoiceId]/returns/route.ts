@@ -55,11 +55,19 @@ function prorateAmount(amount: bigint, part: bigint, whole: bigint) {
 }
 
 function logStep(stage: string, data?: Record<string, unknown>) {
+  if (process.env.NODE_ENV === "production") return;
   console.log(`[PURCHASE_RETURN][${stage}]`, JSON.stringify(data ?? {}));
 }
 
 function logError(stage: string, error: unknown, context?: Record<string, unknown>) {
   const err = error as Error & { code?: string; meta?: Record<string, unknown> };
+  if (process.env.NODE_ENV === "production") {
+    console.error(`[PURCHASE_RETURN][${stage}][ERROR]`, JSON.stringify({
+      name: err?.name ?? "Unknown",
+      code: err?.code ?? undefined,
+    }));
+    return;
+  }
   console.error(`[PURCHASE_RETURN][${stage}][ERROR]`, JSON.stringify({
     ...context,
     name: err?.name ?? "Unknown",
@@ -237,6 +245,9 @@ export async function POST(request: Request, context: RouteContext) {
         quantity: Prisma.Decimal;
         amount: bigint;
         inventoryCost: bigint;
+        productName: string;
+        productSku: string | null;
+        unitPrice: bigint;
       }[] = [];
       let total = 0n;
 
@@ -284,7 +295,7 @@ export async function POST(request: Request, context: RouteContext) {
 
         const product = await tx.product.findFirst({
           where: { id: original.item.productId, businessId, isActive: true },
-          select: { id: true, stock: true, inventoryValue: true, averageCost: true },
+          select: { id: true, name: true, sku: true, stock: true, inventoryValue: true, averageCost: true },
         });
         if (!product || product.stock.lessThan(quantity)) {
           logStep("RETURN_STOCK_INSUFFICIENT", { requestId, productId: original.item.productId, requested: quantity.toString(), available: product?.stock.toString() });
@@ -326,6 +337,16 @@ export async function POST(request: Request, context: RouteContext) {
           quantity,
           amount,
           inventoryCost,
+          productName: product.name,
+          productSku: product.sku,
+          unitPrice:
+            requestedUnitPrice !== undefined
+              ? currencyInputToRial(requestedUnitPrice, currencyUnit)
+              : prorateAmount(
+                  amount,
+                  1000n,
+                  BigInt(quantity.mul(1000).toFixed(0)),
+                ),
         });
         total += amount;
       }
@@ -543,6 +564,7 @@ function serializePurchaseReturn<
       quantity: Prisma.Decimal;
       amount: bigint;
       inventoryCost: bigint;
+      unitPrice?: bigint | null;
     }[];
     payments: {
       amount: bigint;
@@ -559,6 +581,7 @@ function serializePurchaseReturn<
       quantity: item.quantity.toString(),
       amount: item.amount.toString(),
       inventoryCost: item.inventoryCost.toString(),
+      unitPrice: item.unitPrice?.toString() ?? null,
     })),
     payments: purchaseReturn.payments.map((payment) => ({
       ...payment,

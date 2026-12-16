@@ -108,6 +108,7 @@ export async function GET(request: Request, context: RouteContext) {
       invoiceDate: Date;
       total: bigint;
       paidAmount: bigint;
+      discountAmount: bigint;
       balanceDue: bigint;
       paymentMethods: PaymentMethodSummary[];
     }[]>`
@@ -119,7 +120,11 @@ export async function GET(request: Request, context: RouteContext) {
           COALESCE(SUM(p."amount") FILTER (
             WHERE p."method" <> 'LEDGER'
               AND (p."method" <> 'CHECK' OR p."checkClearedAt" IS NOT NULL)
-          ), 0) AS "paidAmount"
+          ), 0) AS "paidAmount",
+          COALESCE(SUM(p."discountAmount") FILTER (
+            WHERE p."method" <> 'LEDGER'
+              AND (p."method" <> 'CHECK' OR p."checkClearedAt" IS NOT NULL)
+          ), 0) AS "discountAmount"
         FROM "Payment" p
         WHERE p."businessId" = ${user.business.id}
           AND p."status" = 'CONFIRMED'
@@ -130,6 +135,7 @@ export async function GET(request: Request, context: RouteContext) {
         SELECT
           "invoiceId",
           SUM("paidAmount") AS "paidAmount",
+          SUM("discountAmount") AS "discountAmount",
           jsonb_agg(jsonb_build_object(
             'method', "method"::text,
             'amount', amount::text,
@@ -159,7 +165,9 @@ export async function GET(request: Request, context: RouteContext) {
           i."invoiceDate",
           i."total",
           COALESCE(pt."paidAmount", 0) AS "paidAmount",
+          COALESCE(pt."discountAmount", 0) AS "discountAmount",
           i."total" - COALESCE(pt."paidAmount", 0)
+            - COALESCE(pt."discountAmount", 0)
             - COALESCE(rt.amount, 0) AS "balanceDue",
           COALESCE(pt."paymentMethods", '[]'::jsonb) AS "paymentMethods"
         FROM "Invoice" i
@@ -194,6 +202,7 @@ export async function GET(request: Request, context: RouteContext) {
         invoiceDate: invoice.invoiceDate.toISOString(),
         total: invoice.total.toString(),
         paidAmount: invoice.paidAmount.toString(),
+        discountAmount: invoice.discountAmount.toString(),
         balanceDue: invoice.balanceDue.toString(),
       })),
       nextCursor,

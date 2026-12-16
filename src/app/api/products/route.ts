@@ -175,11 +175,22 @@ export async function GET(request: NextRequest) {
         activeCount: bigint;
         archivedCount: bigint;
         lowStockCount: bigint;
+        needsReviewCount: bigint;
         inventoryValue: bigint;
       }[]>`SELECT
             COUNT(*) FILTER (WHERE "isActive") AS "activeCount",
             COUNT(*) FILTER (WHERE NOT "isActive") AS "archivedCount",
             COUNT(*) FILTER (WHERE "isActive" AND "stock" <= "minStock") AS "lowStockCount",
+            COUNT(*) FILTER (WHERE "isActive" AND (
+              "stock" <= "minStock"
+              OR EXISTS (
+                SELECT 1 FROM "Backorder" b
+                WHERE b."productId" = "Product"."id"
+                  AND b."businessId" = ${user.business.id}
+                  AND b."cancelledAt" IS NULL
+                  AND b."outstanding" > 0
+              )
+            )) AS "needsReviewCount",
             COALESCE(SUM("inventoryValue") FILTER (WHERE "isActive"), 0) AS "inventoryValue"
           FROM "Product" WHERE "businessId" = ${user.business.id}`,
     ]);
@@ -194,6 +205,7 @@ export async function GET(request: NextRequest) {
         total: Number(stats[0]?.activeCount ?? 0n),
         archived: Number(stats[0]?.archivedCount ?? 0n),
         lowStock: Number(stats[0]?.lowStockCount ?? 0n),
+        needsReview: Number(stats[0]?.needsReviewCount ?? 0n),
         inventoryValue: (stats[0]?.inventoryValue ?? 0n).toString(),
       },
     });

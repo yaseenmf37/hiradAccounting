@@ -11,11 +11,19 @@ const schema = z.object({
 });
 
 function logStep(stage: string, data?: Record<string, unknown>) {
+  if (process.env.NODE_ENV === "production") return;
   console.log(`[BULK_PRICE][${stage}]`, JSON.stringify(data ?? {}));
 }
 
 function logError(stage: string, error: unknown) {
   const err = error as Error & { code?: string; meta?: Record<string, unknown> };
+  if (process.env.NODE_ENV === "production") {
+    console.error(`[BULK_PRICE][${stage}][ERROR]`, JSON.stringify({
+      name: err?.name ?? "Unknown",
+      code: err?.code ?? undefined,
+    }));
+    return;
+  }
   console.error(`[BULK_PRICE][${stage}][ERROR]`, JSON.stringify({
     name: err?.name ?? "Unknown",
     message: err?.message ?? String(error),

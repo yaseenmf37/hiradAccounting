@@ -58,7 +58,7 @@ export type InvoicePrintData = {
 
 const moneyFormat = new Intl.NumberFormat("fa-IR");
 const quantityFormat = new Intl.NumberFormat("fa-IR", {
-  maximumFractionDigits: 3,
+  maximumFractionDigits: 0,
 });
 
 function parseAmount(value: string | null | undefined) {
@@ -85,7 +85,7 @@ function formatQuantity(value: string | null | undefined) {
 function formatDiscountPercent(value: string) {
   const percent = Number(value);
   return Number.isFinite(percent)
-    ? `${new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 2 }).format(percent)}٪`
+    ? `${new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 1 }).format(percent)}٪`
     : "";
 }
 

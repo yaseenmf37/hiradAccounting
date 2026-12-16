@@ -1,10 +1,12 @@
 
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  ArrowUp,
+  ArrowDown,
   Plus,
   Search,
   RefreshCw,
@@ -34,6 +36,7 @@ import {
   getOfflineOutboxOperations,
   isOfflineWorkspaceUnlocked,
 } from "@/lib/offline-storage";
+import { allocatePaymentAcrossInvoices } from "@/lib/payment-allocation";
 
 type CurrencyUnit = "RIAL" | "TOMAN";
 type PaymentType = "RECEIPT" | "PAYMENT";
@@ -63,6 +66,13 @@ type Invoice = {
   contact?: { id: string; name: string } | null;
   contactNameSnapshot?: string | null;
   balance?: bigint;
+  paidCreditedAmount?: string;
+  creditedDiscountAmount?: string;
+  returnsAmount?: string;
+  netAmount?: string;
+  balanceDue?: string;
+  pendingCheckAmount?: string;
+  discount?: string;
 };
 
 type Payment = {
@@ -73,6 +83,10 @@ type Payment = {
   method: PaymentMethod;
   status: PaymentStatus;
   amount: string;
+  discountAmount?: string;
+  paymentGroupId?: string | null;
+  groupRepresentativeId?: string | null;
+  groupPayments?: Payment[];
   trackingNumber: string | null;
   checkNumber?: string | null;
   checkIssuedAt?: string | null;
@@ -100,8 +114,8 @@ type PaymentForm = {
   type: PaymentType;
   method: PaymentMethod;
   contactId: string;
-  invoiceId: string;
   amount: string;
+  discountAmount: string;
   trackingNumber: string;
   checkNumber: string;
   checkIssuedAt: string;
@@ -117,8 +131,8 @@ const emptyForm: PaymentForm = {
   type: "RECEIPT",
   method: "CASH",
   contactId: "",
-  invoiceId: "",
   amount: "",
+  discountAmount: "",
   trackingNumber: "",
   checkNumber: "",
   checkIssuedAt: "",
@@ -141,6 +155,11 @@ const methodLabels: Record<PaymentMethod, string> = {
   CHECK: "چک",
 };
 
+import {
+  formatInvoiceDate,
+  invoiceDateToDay,
+  toInvoiceDateObject,
+} from "@/lib/invoice-dates";
 import { formatCurrency, getCurrencyLabel } from "@/lib/currency";
 
 function formatAmount(value: string | number | bigint, unit: CurrencyUnit) {
@@ -230,41 +249,27 @@ export default function PaymentsClient({
   const [serverStats, setServerStats] = useState({
     receipts: "0",
     payments: "0",
+    discounts: "0",
     confirmedCount: 0,
   });
+  const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<string[]>([]);
+  const [expandedPaymentGroups, setExpandedPaymentGroups] = useState<Set<string>>(
+    () => new Set(),
+  );
   const debouncedSearch = useDebouncedValue(search);
   const [contactSearch, setContactSearch] = useState("");
   const [invoiceSearch, setInvoiceSearch] = useState("");
   const debouncedContactSearch = useDebouncedValue(contactSearch);
   const debouncedInvoiceSearch = useDebouncedValue(invoiceSearch);
   const paging = useCursorPage();
-
-  const invoiceBalances = useMemo(() => {
-    const confirmedByInvoice = new Map<string, bigint>();
-    for (const payment of payments) {
-      if (
-        payment.invoiceId &&
-        payment.status === "CONFIRMED" &&
-        (payment.method !== "CHECK" || payment.checkClearedAt)
-      ) {
-        const prev = confirmedByInvoice.get(payment.invoiceId) ?? 0n;
-        confirmedByInvoice.set(payment.invoiceId, prev + BigInt(payment.amount));
-      }
-    }
-    const map = new Map<string, bigint>();
-    for (const invoice of invoices) {
-      const paid = confirmedByInvoice.get(invoice.id) ?? 0n;
-      map.set(invoice.id, BigInt(invoice.total) - paid);
-    }
-    return map;
-  }, [payments, invoices]);
+  const { cursor, setNextCursor } = paging;
 
   useEffect(() => {
     if (
       quickAction?.action === "payment" &&
       quickAction.targetView === "payments"
     ) openCreateModal();
-  }, [quickAction?.requestId, quickAction?.action]);
+  }, [quickAction?.requestId, quickAction?.action, quickAction?.targetView]);
 
   const loadData = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -273,7 +278,7 @@ export default function PaymentsClient({
     try {
       const params = new URLSearchParams();
       params.set("limit", "50");
-      if (paging.cursor) params.set("cursor", paging.cursor);
+      if (cursor) params.set("cursor", cursor);
       if (typeFilter !== "ALL") params.set("type", typeFilter);
       if (statusFilter !== "ALL") params.set("status", statusFilter);
       if (debouncedSearch.trim()) params.set("search", debouncedSearch.trim());
@@ -293,9 +298,10 @@ export default function PaymentsClient({
       setServerStats(paymentData.stats ?? {
         receipts: "0",
         payments: "0",
+        discounts: "0",
         confirmedCount: 0,
       });
-      paging.setNextCursor(paymentData.nextCursor ?? null);
+      setNextCursor(paymentData.nextCursor ?? null);
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") return;
       if (!navigator.onLine || err instanceof TypeError) {
@@ -369,6 +375,12 @@ export default function PaymentsClient({
               method: body.method as PaymentMethod,
               status: operation.status === "synced" ? "CONFIRMED" : "PENDING",
               amount: (BigInt(body.amount) * (currencyUnit === "TOMAN" ? 10n : 1n)).toString(),
+              discountAmount: (
+                BigInt(typeof body.discountAmount === "number" ? body.discountAmount : 0) *
+                (currencyUnit === "TOMAN" ? 10n : 1n)
+              ).toString(),
+              paymentGroupId:
+                typeof body.paymentGroupId === "string" ? body.paymentGroupId : null,
               trackingNumber: typeof body.trackingNumber === "string" ? body.trackingNumber : null,
               checkNumber: typeof body.checkNumber === "string" ? body.checkNumber : null,
               checkIssuedAt: typeof body.checkIssuedAt === "string" ? body.checkIssuedAt : null,
@@ -414,9 +426,12 @@ export default function PaymentsClient({
             payments: includedInTotals
               .filter((payment) => payment.type === "PAYMENT")
               .reduce((sum, payment) => sum + BigInt(payment.amount), 0n).toString(),
+            discounts: includedInTotals
+              .filter((payment) => payment.type === "RECEIPT")
+              .reduce((sum, payment) => sum + BigInt(payment.discountAmount ?? "0"), 0n).toString(),
             confirmedCount: confirmed.length,
           });
-          paging.setNextCursor(null);
+          setNextCursor(null);
           setError("");
           return;
         } catch (cacheError) {
@@ -429,11 +444,13 @@ export default function PaymentsClient({
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [debouncedSearch, typeFilter, statusFilter, paging.cursor, paging.setNextCursor, userId, businessId, currencyUnit]);
+  }, [debouncedSearch, typeFilter, statusFilter, cursor, setNextCursor, userId, businessId, currencyUnit]);
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadData(controller.signal);
+    queueMicrotask(() => {
+      if (!controller.signal.aborted) void loadData(controller.signal);
+    });
     return () => controller.abort();
   }, [loadData]);
 
@@ -577,23 +594,32 @@ export default function PaymentsClient({
 
   function openCreateModal() {
     setForm(emptyForm);
+    setSelectedInvoiceIds([]);
     setContactSearch("");
     setInvoiceSearch("");
     setError("");
     setModalOpen(true);
   }
 
-  const selectedInvoice = invoices.find(
-    (invoice) => invoice.id === form.invoiceId
-  );
+  const selectedInvoices = selectedInvoiceIds
+    .map((invoiceId) => invoices.find((invoice) => invoice.id === invoiceId))
+    .filter((invoice): invoice is Invoice => Boolean(invoice));
+  const selectedContactId = selectedInvoiceIds.length > 0
+    ? selectedInvoices[0]?.contactId ?? null
+    : form.contactId || null;
 
   const availableInvoices = invoices.filter((invoice) => {
     const expectedType = form.type === "RECEIPT" ? "SALE" : "PURCHASE";
     const query = invoiceSearch.trim().toLocaleLowerCase();
+    const balance = BigInt(invoice.balanceDue ?? invoice.total);
 
     return (
+      invoice.status === "ISSUED" &&
       invoice.type === expectedType &&
-      (!form.contactId || invoice.contactId === form.contactId) &&
+      balance > 0n &&
+      (selectedInvoiceIds.length === 0 && !form.contactId
+        ? true
+        : invoice.contactId === selectedContactId) &&
       (!query ||
         invoice.invoiceNumber.toLocaleLowerCase().includes(query) ||
         invoice.contact?.name.toLocaleLowerCase().includes(query))
@@ -601,21 +627,103 @@ export default function PaymentsClient({
   });
 
   function handleTypeChange(type: PaymentType) {
+    setSelectedInvoiceIds([]);
     setForm((previous) => ({
       ...previous,
       type,
-      invoiceId: "",
       contactId: "",
+      discountAmount: "",
     }));
   }
 
   function handleContactChange(contactId: string) {
+    setSelectedInvoiceIds([]);
     setForm((previous) => ({
       ...previous,
       contactId,
-      invoiceId: "",
+      discountAmount: "",
     }));
   }
+
+  function toggleInvoiceSelection(invoice: Invoice) {
+    if (
+      !selectedInvoiceIds.includes(invoice.id) &&
+      selectedInvoiceIds.length >= 50
+    ) {
+      setError("حداکثر ۵۰ فاکتور را می‌توان در یک پرداخت گروهی انتخاب کرد.");
+      return;
+    }
+    setError("");
+    setSelectedInvoiceIds((previous) => {
+      if (previous.includes(invoice.id)) {
+        return previous.filter((id) => id !== invoice.id);
+      }
+      return [...previous, invoice.id];
+    });
+    if (
+      !form.contactId &&
+      invoice.contactId &&
+      !selectedInvoiceIds.includes(invoice.id)
+    ) {
+      setForm((previous) => ({ ...previous, contactId: invoice.contactId ?? "" }));
+    }
+  }
+
+  function moveSelectedInvoice(index: number, direction: -1 | 1) {
+    setSelectedInvoiceIds((previous) => {
+      const targetIndex = index + direction;
+      if (targetIndex < 0 || targetIndex >= previous.length) return previous;
+      const next = [...previous];
+      [next[index], next[targetIndex]] = [next[targetIndex], next[index]];
+      return next;
+    });
+  }
+
+  function togglePaymentGroup(groupId: string) {
+    setExpandedPaymentGroups((previous) => {
+      const next = new Set(previous);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  }
+
+  function parseDisplayAmountToRial(value: string): bigint {
+    const normalized = value
+      .replace(/[۰-۹]/g, (d) => "۰۱۲۳۴۵۶۷۸۹".indexOf(d).toString())
+      .replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d).toString())
+      .replace(/[٫،]/g, ".")
+      .replace(/[\s,٬]/g, "");
+    if (!/^\d+$/.test(normalized)) return 0n;
+    return BigInt(normalized) * (currencyUnit === "TOMAN" ? 10n : 1n);
+  }
+
+  const allocationPreview = allocatePaymentAcrossInvoices(
+    selectedInvoices.map((invoice) => ({
+      id: invoice.id,
+      balance: BigInt(invoice.balanceDue ?? invoice.total) > 0n
+        ? BigInt(invoice.balanceDue ?? invoice.total)
+        : 0n,
+    })),
+    parseDisplayAmountToRial(form.amount),
+    form.type === "RECEIPT" ? parseDisplayAmountToRial(form.discountAmount) : 0n,
+  );
+  const totalSelectedBalance = allocationPreview.allocations.reduce(
+    (sum, row) => sum + row.balance,
+    0n,
+  );
+  const allocatedCash = allocationPreview.allocations.reduce(
+    (sum, row) => sum + row.cashAmount,
+    0n,
+  );
+  const allocatedDiscount = allocationPreview.allocations.reduce(
+    (sum, row) => sum + row.discountAmount,
+    0n,
+  );
+  const previewCredit =
+    parseDisplayAmountToRial(form.amount) +
+    (form.type === "RECEIPT" ? parseDisplayAmountToRial(form.discountAmount) : 0n);
+  const checkIsPending = form.method === "CHECK" && !form.checkClearedAt;
 
   async function submitPayment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -637,19 +745,48 @@ export default function PaymentsClient({
         throw new Error("مبلغ باید یک عدد صحیح و مثبت باشد.");
       }
 
-      if (!navigator.onLine && form.invoiceId && invoices.some(
-        (invoice) => invoice.id === form.invoiceId && invoice.status !== "ISSUED",
+      const normalizedDiscount = (form.discountAmount.trim() || "0")
+        .replace(/[۰-۹]/g, (d) => "۰۱۲۳۴۵۶۷۸۹".indexOf(d).toString())
+        .replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d).toString())
+        .replace(/[٫،]/g, ".")
+        .replace(/[\s,٬]/g, "");
+      const discountAmount = Number(normalizedDiscount);
+
+      if (!Number.isSafeInteger(discountAmount) || discountAmount < 0) {
+        throw new Error("مبلغ تخفیف پرداخت باید یک عدد صحیح نامنفی باشد.");
+      }
+      if (discountAmount > 0 && form.type !== "RECEIPT") {
+        throw new Error("تخفیف پرداخت فقط هنگام دریافت از مشتری روی فاکتور فروش مجاز است.");
+      }
+      if (discountAmount > 0 && selectedInvoiceIds.length === 0) {
+        throw new Error("تخفیف پرداخت فقط روی فاکتور ثبت می‌شود؛ ابتدا فاکتور را انتخاب کنید.");
+      }
+      if (selectedInvoiceIds.length > 0 && previewCredit > totalSelectedBalance) {
+        throw new Error("مبلغ پرداخت و تخفیف از مجموع مانده فاکتورهای انتخاب‌شده بیشتر است.");
+      }
+      if (
+        selectedInvoiceIds.length > 0 &&
+        (allocationPreview.unallocatedCash > 0n ||
+          allocationPreview.unallocatedDiscount > 0n)
+      ) {
+        throw new Error("مبلغی از پرداخت به فاکتورهای انتخاب‌شده تخصیص‌نیافته است.");
+      }
+      if (!navigator.onLine && selectedInvoiceIds.some(
+        (invoiceId) => invoices.some(
+          (invoice) => invoice.id === invoiceId && invoice.status !== "ISSUED",
+        ),
       )) {
         throw new Error("پرداخت فاکتور محلی تا زمان ثبت و صدور فاکتور در سرور مجاز نیست.");
       }
 
-      const id = crypto.randomUUID();
-      const body = {
+      const isGroup = selectedInvoiceIds.length >= 2;
+      const idempotencyId = crypto.randomUUID();
+      const commonBody = {
         type: form.type,
         method: form.method,
         contactId: form.contactId || null,
-        invoiceId: form.invoiceId || null,
         amount,
+        discountAmount,
         trackingNumber: form.trackingNumber.trim() || null,
         checkNumber: form.method === "CHECK" ? form.checkNumber.trim() || null : null,
         checkIssuedAt: form.method === "CHECK" ? form.checkIssuedAt || null : null,
@@ -662,9 +799,19 @@ export default function PaymentsClient({
             : null,
         description: form.description.trim() || null,
         paidAt: new Date(form.paidAt).toISOString(),
-        id,
       };
-      pendingCreate = { id, body };
+      const body: Record<string, unknown> = isGroup
+        ? {
+            ...commonBody,
+            invoiceIds: selectedInvoiceIds,
+            paymentGroupId: idempotencyId,
+          }
+        : {
+            ...commonBody,
+            invoiceId: selectedInvoiceIds[0] ?? null,
+            id: idempotencyId,
+          };
+      pendingCreate = { id: idempotencyId, body };
       const saveOfflinePayment = async () => {
         if (!pendingCreate) throw new Error("شناسه پایدار تراکنش آفلاین ساخته نشد.");
         const account = getOfflineAccountKey(userId, businessId);
@@ -673,7 +820,7 @@ export default function PaymentsClient({
         }
         const dependsOnOperationIds = await getOfflineDependencyOperationIds(
           account,
-          [form.contactId, form.invoiceId],
+          [form.contactId, ...selectedInvoiceIds],
         );
         await enqueueOfflineOperation(account, {
           entityType: "payment",
@@ -695,7 +842,7 @@ export default function PaymentsClient({
 
       const response = await fetch("/api/payments", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "Idempotency-Key": id },
+        headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyId },
         body: JSON.stringify(body),
       });
 
@@ -711,7 +858,8 @@ export default function PaymentsClient({
 
       setModalOpen(false);
       setForm(emptyForm);
-      setSuccess("تراکنش با موفقیت ثبت شد.");
+      setSelectedInvoiceIds([]);
+      setSuccess(isGroup ? "پرداخت گروهی با موفقیت ثبت شد." : "تراکنش با موفقیت ثبت شد.");
       await loadData();
     } catch (err) {
       if (
@@ -726,7 +874,7 @@ export default function PaymentsClient({
           }
           const dependsOnOperationIds = await getOfflineDependencyOperationIds(
             account,
-            [form.contactId, form.invoiceId],
+            [form.contactId, ...selectedInvoiceIds],
           );
           await enqueueOfflineOperation(account, {
             entityType: "payment",
@@ -753,9 +901,14 @@ export default function PaymentsClient({
 
   async function cancelPayment(payment: Payment) {
     if (payment.status !== "CONFIRMED") return;
+    const groupPayments = payment.groupPayments ?? [payment];
+    const amount = groupPayments.reduce(
+      (sum, row) => sum + BigInt(row.amount),
+      0n,
+    );
 
     const reason = window.prompt(
-      `دلیل لغو تراکنش ${formatAmount(payment.amount, currencyUnit)} ${currencyLabel(currencyUnit)} را وارد کنید:`
+      `دلیل لغو ${payment.paymentGroupId ? `پرداخت گروهی با ${groupPayments.length.toLocaleString("fa-IR")} تخصیص و مبلغ ${formatAmount(amount, currencyUnit)}` : `تراکنش ${formatAmount(amount, currencyUnit)}`} ${currencyLabel(currencyUnit)} را وارد کنید:`
     );
 
     if (!reason || reason.trim().length < 3) return;
@@ -779,7 +932,11 @@ export default function PaymentsClient({
         throw new Error(data.error || "لغو تراکنش ناموفق بود.");
       }
 
-      setSuccess("تراکنش با موفقیت لغو شد.");
+      setSuccess(
+        data.cancelledCount > 1
+          ? `پرداخت گروهی و ${Number(data.cancelledCount).toLocaleString("fa-IR")} تخصیص آن با موفقیت لغو شد.`
+          : "تراکنش با موفقیت لغو شد.",
+      );
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "لغو تراکنش ناموفق بود.");
@@ -806,7 +963,11 @@ export default function PaymentsClient({
 
       setCheckClearingId(null);
       setCheckClearDate("");
-      setSuccess("تاریخ پاس‌شدن چک ثبت شد.");
+      setSuccess(
+        data.clearedCount > 1
+          ? `وصول چک برای ${Number(data.clearedCount).toLocaleString("fa-IR")} تخصیص گروهی ثبت شد.`
+          : "تاریخ پاس‌شدن چک ثبت شد.",
+      );
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "ثبت پاس‌شدن چک ناموفق بود.");
@@ -815,6 +976,13 @@ export default function PaymentsClient({
 
   const totalReceipts = BigInt(serverStats.receipts);
   const totalPayments = BigInt(serverStats.payments);
+  const totalDiscounts = BigInt(serverStats.discounts ?? "0");
+  const displayPayments = payments.filter(
+    (payment) =>
+      !payment.paymentGroupId ||
+      !payment.groupRepresentativeId ||
+      payment.groupRepresentativeId === payment.id,
+  );
 
   return (
     <section dir="rtl" className="space-y-7">
@@ -836,7 +1004,7 @@ export default function PaymentsClient({
         </button>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-2xl border border-[#293642] bg-[#17232d] p-5">
           <div className="flex items-center justify-between">
             <span className="text-sm text-slate-400">مجموع دریافت‌ها</span>
@@ -860,6 +1028,19 @@ export default function PaymentsClient({
           </p>
           <span className="mt-1 block text-xs text-slate-500">
             {currencyLabel(currencyUnit)}
+          </span>
+        </div>
+
+        <div className="rounded-2xl border border-[#293642] bg-[#17232d] p-5">
+          <div className="flex items-center justify-between">
+            <span className="text-sm text-slate-400">مجموع تخفیف‌های پرداخت</span>
+            <Receipt className="text-amber-400" size={22} />
+          </div>
+          <p className="mt-3 text-xl font-bold text-white">
+            {formatAmount(totalDiscounts, currencyUnit)}
+          </p>
+          <span className="mt-1 block text-xs text-slate-500">
+            {currencyLabel(currencyUnit)} — بدون گردش نقدی
           </span>
         </div>
 
@@ -975,7 +1156,7 @@ export default function PaymentsClient({
                     در حال دریافت تراکنش‌ها...
                   </td>
                 </tr>
-              ) : payments.length === 0 ? (
+              ) : displayPayments.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="py-14 text-center">
                     <Receipt className="mx-auto mb-3 text-slate-600" size={32} />
@@ -985,9 +1166,27 @@ export default function PaymentsClient({
                   </td>
                 </tr>
               ) : (
-                payments.map((payment) => (
+                displayPayments.map((payment) => {
+                  const groupPayments = payment.groupPayments ?? [payment];
+                  const isGroup = Boolean(payment.paymentGroupId);
+                  const displayAmount = groupPayments.reduce(
+                    (sum, row) => sum + BigInt(row.amount),
+                    0n,
+                  );
+                  const displayDiscount = groupPayments.reduce(
+                    (sum, row) => sum + BigInt(row.discountAmount ?? "0"),
+                    0n,
+                  );
+                  const groupId = payment.paymentGroupId;
+                  const groupExpanded = groupId
+                    ? expandedPaymentGroups.has(groupId)
+                    : false;
+                  const invoiceCount = groupPayments.filter(
+                    (row) => row.invoiceId,
+                  ).length;
+                  return (
+                  <Fragment key={payment.id}>
                   <tr
-                    key={payment.id}
                     className="text-sm transition hover:bg-white/[0.02]"
                   >
                     <td className="px-5 py-4">
@@ -1012,18 +1211,25 @@ export default function PaymentsClient({
                     </td>
 
                     <td className="px-5 py-4 font-bold text-white">
-                      {formatAmount(payment.amount, currencyUnit)}
+                      {formatAmount(displayAmount, currencyUnit)}
                       <span className="mr-1 text-xs font-normal text-slate-500">
                         {currencyLabel(currencyUnit)}
                       </span>
+                      {displayDiscount > 0n && (
+                        <span className="mt-1 block text-xs font-normal text-amber-300">
+                          تخفیف پرداخت: {formatAmount(displayDiscount, currencyUnit)} {currencyLabel(currencyUnit)}
+                        </span>
+                      )}
                     </td>
 
                     <td className="px-5 py-4 text-slate-300">
                       {methodLabels[payment.method]}
                       {payment.method === "CHECK" && (
                         <span className="mt-1 block text-xs text-slate-500">
-                          {payment.checkClearedAt
-                            ? `پاس‌شده: ${new Date(payment.checkClearedAt).toLocaleDateString("fa-IR-u-ca-persian", { timeZone: "Asia/Tehran" })}`
+                          {payment.status === "CANCELLED"
+                            ? "چک لغو شده"
+                            : payment.checkClearedAt
+                            ? `پاس‌شده: ${formatInvoiceDate(payment.checkClearedAt)}`
                             : "پاس‌نشده / نامشخص"}
                         </span>
                       )}
@@ -1034,18 +1240,33 @@ export default function PaymentsClient({
                     </td>
 
                     <td className="px-5 py-4 text-slate-300">
-                      {payment.invoice?.invoiceNumber || "—"}
+                      {isGroup ? (
+                        <button
+                          type="button"
+                          onClick={() => groupId && togglePaymentGroup(groupId)}
+                          className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200"
+                          aria-expanded={groupExpanded}
+                        >
+                          {invoiceCount.toLocaleString("fa-IR")} فاکتور
+                          {groupExpanded ? <ArrowUp size={14} /> : <ArrowDown size={14} />}
+                        </button>
+                      ) : (
+                        payment.invoice?.invoiceNumber || "—"
+                      )}
+                      {isGroup && (
+                        <span
+                          className="mr-2 inline-flex rounded-full bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-300 ring-1 ring-sky-500/30"
+                          title="این ردیف مجموع پرداخت گروهی است"
+                        >
+                          پرداخت گروهی
+                        </span>
+                      )}
                     </td>
 
                     <td className="px-5 py-4 text-slate-400">
                       <span className="flex items-center gap-2">
                         <CalendarDays size={14} />
-                        {new Date(payment.paidAt).toLocaleDateString("fa-IR-u-ca-persian", {
-                          year: "numeric",
-                          month: "2-digit",
-                          day: "2-digit",
-                          timeZone: "Asia/Tehran",
-                        })}
+                        {formatInvoiceDate(payment.paidAt)}
                       </span>
                     </td>
 
@@ -1073,13 +1294,15 @@ export default function PaymentsClient({
                           {payment.method === "CHECK" && !payment.checkClearedAt && (
                             checkClearingId === payment.id ? (
                               <div className="flex items-center gap-1">
-                                <input
-                                  aria-label="تاریخ واقعی پاس‌شدن چک"
-                                  type="date"
-                                  value={checkClearDate}
-                                  min={payment.checkIssuedAt?.slice(0, 10)}
-                                  onChange={(event) => setCheckClearDate(event.target.value)}
-                                  className="w-32 rounded-lg border border-[#293642] bg-[#111b24] p-2 text-xs text-white"
+                                <DatePicker
+                                  value={checkClearDate ? toInvoiceDateObject(checkClearDate) : ""}
+                                  onChange={(date) => setCheckClearDate(date ? invoiceDateToDay(date as DateObject) : "")}
+                                  minDate={payment.checkIssuedAt ? toInvoiceDateObject(payment.checkIssuedAt) : undefined}
+                                  calendar={persian}
+                                  locale={persian_fa}
+                                  calendarPosition="bottom-right"
+                                  format="YYYY/MM/DD"
+                                  inputClass="w-32 rounded-lg border border-[#293642] bg-[#111b24] p-2 text-xs text-white"
                                 />
                                 <button
                                   type="button"
@@ -1121,7 +1344,45 @@ export default function PaymentsClient({
                       )}
                     </td>
                   </tr>
-                ))
+                  {isGroup && groupExpanded && (
+                    <tr key={`${payment.id}:group-details`} className="bg-[#111b24]/70">
+                      <td colSpan={9} className="px-5 py-4">
+                        <div className="space-y-2">
+                          <p className="text-xs font-semibold text-slate-300">
+                            تخصیص‌های گروه — {groupPayments.length.toLocaleString("fa-IR")} ردیف
+                          </p>
+                          {groupPayments.map((row, index) => (
+                            <div
+                              key={row.id}
+                              className="grid gap-2 rounded-lg border border-[#293642] p-3 text-xs sm:grid-cols-4"
+                            >
+                              <span className="text-white">
+                                {(index + 1).toLocaleString("fa-IR")}. {row.invoice?.invoiceNumber || "بدون فاکتور"}
+                              </span>
+                              <span className="text-slate-300">
+                                مبلغ: {formatAmount(row.amount, currencyUnit)} {currencyLabel(currencyUnit)}
+                              </span>
+                              <span className="text-amber-200">
+                                تخفیف: {formatAmount(row.discountAmount ?? "0", currencyUnit)} {currencyLabel(currencyUnit)}
+                              </span>
+                              <span className={row.status === "CANCELLED" ? "text-red-300" : row.method === "CHECK" && !row.checkClearedAt ? "text-amber-300" : "text-slate-400"}>
+                                {row.status === "CANCELLED"
+                                  ? `لغو/برگشت: ${row.cancelReason || "دلیل ثبت نشده"}`
+                                  : row.method === "CHECK"
+                                  ? row.checkClearedAt
+                                    ? `چک وصول‌شده: ${formatInvoiceDate(row.checkClearedAt)}`
+                                    : "چک در انتظار وصول"
+                                  : `وضعیت: ${row.status === "CONFIRMED" ? "تأییدشده" : "در انتظار همگام‌سازی"}`}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
+                );
+                })
               )}
             </tbody>
           </table>
@@ -1219,47 +1480,128 @@ export default function PaymentsClient({
               </select>
             </Field>
 
-            <Field label="اتصال به فاکتور (اختیاری)">
+            <div className="space-y-2">
+              <span className="text-sm text-slate-300">انتخاب فاکتورهای قابل پرداخت</span>
               <input
                 value={invoiceSearch}
                 onChange={(event) => setInvoiceSearch(event.target.value)}
                 placeholder="جست‌وجوی شماره یا طرف‌حساب فاکتور..."
                 className={`${inputClass} mb-2`}
               />
-              <select
-                value={form.invoiceId}
-                onChange={(event) =>
-                  updateForm("invoiceId", event.target.value)
-                }
-                className={inputClass}
-              >
-                <option value="">پرداخت مستقل / بدون فاکتور</option>
-                {availableInvoices.map((invoice) => {
-                  const balance = invoiceBalances.get(invoice.id) ?? BigInt(invoice.total);
-                  return (
-                    <option key={invoice.id} value={invoice.id}>
-                      {invoice.invoiceNumber} — {invoice.contact?.name || "بدون مخاطب"} (مانده: {formatAmount(balance, currencyUnit)} {currencyLabel(currencyUnit)})
-                    </option>
-                  );
-                })}
-              </select>
-            </Field>
+              <p className="mb-2 text-xs text-slate-500">
+                فقط فاکتورهای صادرشده و دارای مانده نمایش داده می‌شوند. انتخاب چند فاکتور باید از یک طرف حساب باشد.
+              </p>
+              <div className="max-h-72 space-y-2 overflow-y-auto rounded-xl border border-[#293642] p-2">
+                {availableInvoices.length === 0 ? (
+                  <p className="p-3 text-center text-xs text-slate-500">
+                    فاکتور قابل پرداختی با این جست‌وجو پیدا نشد.
+                  </p>
+                ) : (
+                  availableInvoices.map((invoice) => {
+                    const invoiceBalance = BigInt(invoice.balanceDue ?? invoice.total);
+                    const checked = selectedInvoiceIds.includes(invoice.id);
+                    return (
+                      <label
+                        key={invoice.id}
+                        className={`block cursor-pointer rounded-lg border p-3 transition ${
+                          checked
+                            ? "border-green-500/50 bg-green-500/5"
+                            : "border-[#293642] hover:bg-white/[0.03]"
+                        }`}
+                      >
+                        <span className="flex items-start gap-3">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={!checked && selectedInvoiceIds.length >= 50}
+                            onChange={() => toggleInvoiceSelection(invoice)}
+                            className="mt-1 accent-green-500"
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="flex flex-wrap justify-between gap-2 text-sm font-semibold text-white">
+                              <span>{invoice.invoiceNumber} — {invoice.contact?.name || "بدون طرف حساب"}</span>
+                              <span className="text-green-300">
+                                مانده: {formatAmount(invoiceBalance, currencyUnit)} {currencyLabel(currencyUnit)}
+                              </span>
+                            </span>
+                            <span className="mt-2 grid gap-x-4 gap-y-1 text-[11px] text-slate-400 sm:grid-cols-2 lg:grid-cols-3">
+                              <span>مبلغ اصلی: {formatAmount(invoice.total, currencyUnit)}</span>
+                              <span>تخفیف فاکتور: {formatAmount(invoice.discount ?? "0", currencyUnit)}</span>
+                              <span>مرجوعی: {formatAmount(invoice.returnsAmount ?? "0", currencyUnit)}</span>
+                              <span>مبلغ خالص: {formatAmount(invoice.netAmount ?? invoice.total, currencyUnit)}</span>
+                              <span>پرداخت قطعی: {formatAmount(invoice.paidCreditedAmount ?? "0", currencyUnit)}</span>
+                              <span>چک در انتظار وصول: {formatAmount(invoice.pendingCheckAmount ?? "0", currencyUnit)}</span>
+                            </span>
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+            </div>
 
-            {selectedInvoice && (
-              <div className="rounded-xl border border-blue-500/20 bg-blue-500/5 p-4">
-                <p className="text-xs text-slate-400">مبلغ کل فاکتور</p>
-                <p className="mt-1 font-bold text-white">
-                  {formatAmount(BigInt(selectedInvoice.total), currencyUnit)}{" "}
-                  {currencyLabel(currencyUnit)}
-                </p>
-                <p className="mt-2 text-xs text-slate-400">مانده قابل پرداخت</p>
-                <p className="mt-1 font-bold text-green-400">
-                  {formatAmount(invoiceBalances.get(selectedInvoice.id) ?? BigInt(selectedInvoice.total), currencyUnit)}{" "}
-                  {currencyLabel(currencyUnit)}
-                </p>
-                <p className="mt-2 text-xs text-slate-500">
-                  کنترل مانده قابل پرداخت در سرور انجام می‌شود.
-                </p>
+            {selectedInvoices.length > 0 && (
+              <div className="space-y-3 rounded-xl border border-blue-500/20 bg-blue-500/5 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-white">
+                    ترتیب تخصیص — {selectedInvoices.length.toLocaleString("fa-IR")} فاکتور
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedInvoiceIds([]);
+                      setForm((previous) => ({ ...previous, discountAmount: "" }));
+                    }}
+                    className="text-xs text-red-300 hover:text-red-200"
+                  >
+                    حذف همه فاکتورها
+                  </button>
+                </div>
+                {selectedInvoices.map((invoice, index) => (
+                  <div
+                    key={invoice.id}
+                    className="flex flex-wrap items-center gap-2 rounded-lg border border-[#293642] bg-[#111b24]/70 p-3"
+                  >
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-blue-500/15 text-xs font-bold text-blue-200">
+                      {(index + 1).toLocaleString("fa-IR")}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-white">
+                        {invoice.invoiceNumber} — {invoice.contact?.name || "بدون طرف حساب"}
+                      </p>
+                      <p className="mt-1 text-xs text-slate-400">
+                        مانده فعلی: {formatAmount(invoice.balanceDue ?? invoice.total, currencyUnit)} {currencyLabel(currencyUnit)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => moveSelectedInvoice(index, -1)}
+                      disabled={index === 0}
+                      aria-label={`انتقال ${invoice.invoiceNumber} به اولویت بالاتر`}
+                      className="rounded-lg border border-[#293642] p-2 text-slate-300 disabled:opacity-30"
+                    >
+                      <ArrowUp size={16} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => moveSelectedInvoice(index, 1)}
+                      disabled={index === selectedInvoices.length - 1}
+                      aria-label={`انتقال ${invoice.invoiceNumber} به اولویت پایین‌تر`}
+                      className="rounded-lg border border-[#293642] p-2 text-slate-300 disabled:opacity-30"
+                    >
+                      <ArrowDown size={16} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleInvoiceSelection(invoice)}
+                      aria-label={`حذف فاکتور ${invoice.invoiceNumber}`}
+                      className="rounded-lg border border-red-500/30 p-2 text-red-300"
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
 
@@ -1275,6 +1617,76 @@ export default function PaymentsClient({
                 dir="ltr"
               />
             </Field>
+
+            {form.type === "RECEIPT" && selectedInvoiceIds.length > 0 && (
+              <Field label={`تخفیف پرداخت (${currencyLabel(currencyUnit)}) — مستقل از تخفیف فاکتور`}>
+                <NumericInput
+                  min="0"
+                  step="1"
+                  value={form.discountAmount}
+                  onChange={(event) => updateForm("discountAmount", event.target.value)}
+                  placeholder="در صورت توافق، مبلغ تخفیف پرداخت"
+                  className={inputClass}
+                  dir="ltr"
+                />
+              </Field>
+            )}
+
+            {selectedInvoices.length > 0 && (
+              <div className="space-y-3 rounded-xl border border-amber-500/25 bg-amber-500/5 p-4 text-sm">
+                <h3 className="font-bold text-white">پیش‌نمایش تخصیص به ترتیب انتخاب</h3>
+                <div className="grid gap-2 text-xs sm:grid-cols-2">
+                  <p className="text-slate-300">
+                    مبلغ واقعی پرداخت: <strong className="text-white">{formatAmount(parseDisplayAmountToRial(form.amount), currencyUnit)} {currencyLabel(currencyUnit)}</strong>
+                  </p>
+                  <p className="text-slate-300">
+                    تخفیف پرداخت: <strong className="text-amber-200">{formatAmount(parseDisplayAmountToRial(form.discountAmount), currencyUnit)} {currencyLabel(currencyUnit)}</strong>
+                  </p>
+                  <p className="text-slate-300">
+                    مبلغ مؤثر برای تسویه: <strong className="text-white">{formatAmount(previewCredit, currencyUnit)} {currencyLabel(currencyUnit)}</strong>
+                  </p>
+                  <p className="text-slate-300">
+                    تخصیص‌یافته: {formatAmount(allocatedCash, currencyUnit)} پرداخت + {formatAmount(allocatedDiscount, currencyUnit)} تخفیف
+                  </p>
+                </div>
+                {allocationPreview.allocations.map((allocation, index) => {
+                  const invoice = selectedInvoices[index];
+                  if (!invoice) return null;
+                  const currentBalanceAfterPayment = checkIsPending
+                    ? allocation.balance
+                    : allocation.balanceAfterClearance;
+                  return (
+                    <div key={invoice.id} className="rounded-lg border border-[#293642] p-3 text-xs">
+                      <div className="flex flex-wrap justify-between gap-2">
+                        <strong className="text-white">
+                          اولویت {(index + 1).toLocaleString("fa-IR")} — {invoice.invoiceNumber}
+                        </strong>
+                        <span className="text-slate-300">
+                          تخصیص: {formatAmount(allocation.cashAmount, currencyUnit)} پرداخت + {formatAmount(allocation.discountAmount, currencyUnit)} تخفیف
+                        </span>
+                      </div>
+                      <p className="mt-1 text-slate-400">
+                        مانده پس از ثبت: {formatAmount(currentBalanceAfterPayment, currencyUnit)} {currencyLabel(currencyUnit)}
+                        {checkIsPending && allocation.balanceAfterClearance !== allocation.balance
+                          ? ` · پس از وصول چک: ${formatAmount(allocation.balanceAfterClearance, currencyUnit)} ${currencyLabel(currencyUnit)}`
+                          : ""}
+                      </p>
+                    </div>
+                  );
+                })}
+                {(allocationPreview.unallocatedCash > 0n ||
+                  allocationPreview.unallocatedDiscount > 0n) && (
+                  <p className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">
+                    تخصیص‌نیافته: {formatAmount(allocationPreview.unallocatedCash, currencyUnit)} پرداخت + {formatAmount(allocationPreview.unallocatedDiscount, currencyUnit)} تخفیف. ثبت این مبلغ اضافه مجاز نیست؛ مبلغ را کاهش دهید یا فاکتور دارای مانده انتخاب کنید.
+                  </p>
+                )}
+                {checkIsPending && (
+                  <p className="text-xs text-amber-200">
+                    چک هنوز وصول نشده است؛ پرداخت و تخفیف تا زمان وصول در مانده قطعی اثر نمی‌گذارند.
+                  </p>
+                )}
+              </div>
+            )}
 
             <Field label="شماره پیگیری / شماره چک">
               <input
@@ -1293,21 +1705,41 @@ export default function PaymentsClient({
                   <input maxLength={100} value={form.checkNumber} onChange={(event) => updateForm("checkNumber", event.target.value)} className={inputClass} />
                 </Field>
                 <Field label="تاریخ صدور چک">
-                  <input type="date" value={form.checkIssuedAt} onChange={(event) => updateForm("checkIssuedAt", event.target.value)} className={inputClass} />
+                  <DatePicker
+                    value={form.checkIssuedAt ? toInvoiceDateObject(form.checkIssuedAt) : ""}
+                    onChange={(date) => updateForm("checkIssuedAt", date ? invoiceDateToDay(date as DateObject) : "")}
+                    calendar={persian}
+                    locale={persian_fa}
+                    calendarPosition="bottom-right"
+                    format="YYYY/MM/DD"
+                    inputClass={inputClass}
+                  />
                 </Field>
                 <Field label="تاریخ سررسید چک">
-                  <input type="date" min={form.checkIssuedAt || undefined} value={form.checkDueAt} onChange={(event) => updateForm("checkDueAt", event.target.value)} className={inputClass} />
+                  <DatePicker
+                    value={form.checkDueAt ? toInvoiceDateObject(form.checkDueAt) : ""}
+                    onChange={(date) => updateForm("checkDueAt", date ? invoiceDateToDay(date as DateObject) : "")}
+                    minDate={form.checkIssuedAt ? toInvoiceDateObject(form.checkIssuedAt) : undefined}
+                    calendar={persian}
+                    locale={persian_fa}
+                    calendarPosition="bottom-right"
+                    format="YYYY/MM/DD"
+                    inputClass={inputClass}
+                  />
                 </Field>
                 <Field label="در وجه">
                   <input maxLength={150} value={form.payableTo} onChange={(event) => updateForm("payableTo", event.target.value)} className={inputClass} />
                 </Field>
                 <Field label="تاریخ واقعی پاس‌شدن (در صورت پاس‌شدن)">
-                  <input
-                    type="date"
-                    min={form.checkIssuedAt || undefined}
-                    value={form.checkClearedAt}
-                    onChange={(event) => updateForm("checkClearedAt", event.target.value)}
-                    className={inputClass}
+                  <DatePicker
+                    value={form.checkClearedAt ? toInvoiceDateObject(form.checkClearedAt) : ""}
+                    onChange={(date) => updateForm("checkClearedAt", date ? invoiceDateToDay(date as DateObject) : "")}
+                    minDate={form.checkIssuedAt ? toInvoiceDateObject(form.checkIssuedAt) : undefined}
+                    calendar={persian}
+                    locale={persian_fa}
+                    calendarPosition="bottom-right"
+                    format="YYYY/MM/DD"
+                    inputClass={inputClass}
                   />
                 </Field>
               </>

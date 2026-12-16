@@ -17,6 +17,7 @@ import {
   isOfflineWorkspaceUnlocked,
 } from "@/lib/offline-storage";
 import { formatCurrency, getCurrencyLabel } from "@/lib/currency";
+import { formatInvoiceDate } from "@/lib/invoice-dates";
 
 type Product = {
   id: string;
@@ -58,6 +59,41 @@ type Backorder = {
   product: { name: string; unit: string; stock: string };
 };
 
+type NeedsReviewLowEntry = {
+  product: Product;
+  shortage: string;
+  reason: string;
+};
+
+type NeedsReviewBackorderGroup = {
+  product: Product;
+  totalOutstanding: string;
+  earliestCreatedAt: string | null;
+  reason: string;
+  records: {
+    id: string;
+    requested: string;
+    fulfilled: string;
+    outstanding: string;
+    createdAt: string;
+    invoiceId: string;
+    invoiceNumber: string;
+    invoiceStatus: string;
+  }[];
+};
+
+type NeedsReviewData = {
+  lowStock: NeedsReviewLowEntry[];
+  backorderGroups: NeedsReviewBackorderGroup[];
+  counts: {
+    lowStockActive: number;
+    lowStockArchived: number;
+    backorderActive: number;
+    backorderArchived: number;
+    needsReviewActive: number;
+  };
+};
+
 type CurrencyUnit = "RIAL" | "TOMAN";
 type Props = {
   currencyUnit: CurrencyUnit;
@@ -91,7 +127,7 @@ const emptyForm: ProductForm = {
 };
 
 const numberFormat = new Intl.NumberFormat("fa-IR", {
-  maximumFractionDigits: 3,
+  maximumFractionDigits: 0,
 });
 
 function formatNumber(value: string | number) {
@@ -118,16 +154,9 @@ function formatMoney(value: string, unit: CurrencyUnit) {
 
   const fractionDigits = decimalPlaces + (unit === "TOMAN" ? 1 : 0);
   const denominator = 10n ** BigInt(fractionDigits);
-  const wholeDisplay = digits / denominator;
-  const fractionDisplay = (digits % denominator)
-    .toString()
-    .padStart(fractionDigits, "0")
-    .replace(/0+$/, "");
-  const formattedFraction = fractionDisplay
-    ? `٫${fractionDisplay.replace(/\d/g, (digit) => "۰۱۲۳۴۵۶۷۸۹"[Number(digit)])}`
-    : "";
+  const roundedDisplay = (digits + denominator / 2n) / denominator;
 
-  return `${isNegative ? "−" : ""}${new Intl.NumberFormat("fa-IR").format(wholeDisplay)}${formattedFraction} ${getCurrencyLabel(unit)}`;
+  return `${isNegative && roundedDisplay !== 0n ? "−" : ""}${new Intl.NumberFormat("fa-IR").format(roundedDisplay)} ${getCurrencyLabel(unit)}`;
 }
 
 async function readResponse(response: Response) {
@@ -176,10 +205,15 @@ export default function InventoryClient({
   const [bulkPriceField, setBulkPriceField] = useState<"PURCHASE" | "SALE">("SALE");
   const [bulkPercent, setBulkPercent] = useState("");
   const [backorders, setBackorders] = useState<Backorder[]>([]);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState("");
+  const [reviewData, setReviewData] = useState<NeedsReviewData | null>(null);
   const [productTotal, setProductTotal] = useState(0);
   const [productStats, setProductStats] = useState({
     total: 0,
     lowStock: 0,
+    needsReview: 0,
     archived: 0,
     inventoryValue: "0",
   });
@@ -193,10 +227,17 @@ export default function InventoryClient({
       quickAction?.action !== "product" ||
       quickAction.targetView !== "inventory"
     ) return;
-    setForm(emptyForm);
-    setEditingProduct(null);
-    setError("");
-    setModalOpen(true);
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setForm(emptyForm);
+      setEditingProduct(null);
+      setError("");
+      setModalOpen(true);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [quickAction?.requestId, quickAction?.action]);
 
   const loadData = useCallback(async (signal?: AbortSignal) => {
@@ -223,6 +264,7 @@ export default function InventoryClient({
       setProductStats(productsData.stats ?? {
         total: 0,
         lowStock: 0,
+        needsReview: 0,
         archived: 0,
         inventoryValue: "0",
       });
@@ -253,6 +295,9 @@ export default function InventoryClient({
           setProductStats({
             total: localProducts.filter((product) => product.isActive).length,
             lowStock: localProducts.filter(
+              (product) => product.isActive && Number(product.stock) <= Number(product.minStock),
+            ).length,
+            needsReview: localProducts.filter(
               (product) => product.isActive && Number(product.stock) <= Number(product.minStock),
             ).length,
             archived: localProducts.filter((product) => !product.isActive).length,
@@ -318,7 +363,11 @@ export default function InventoryClient({
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadData(controller.signal);
+    void Promise.resolve().then(() => {
+      if (!controller.signal.aborted) {
+        return loadData(controller.signal);
+      }
+    });
     return () => controller.abort();
   }, [loadData]);
 
@@ -359,7 +408,11 @@ export default function InventoryClient({
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadBackorders(controller.signal);
+    void Promise.resolve().then(() => {
+      if (!controller.signal.aborted) {
+        return loadBackorders(controller.signal);
+      }
+    });
     return () => controller.abort();
   }, [loadBackorders]);
 
@@ -620,6 +673,27 @@ export default function InventoryClient({
     }
   }
 
+  async function openReview() {
+    setReviewOpen(true);
+    setReviewLoading(true);
+    setReviewError("");
+
+    try {
+      const response = await fetch("/api/products/needs-review", {
+        cache: "no-store",
+      });
+      const data = await readResponse(response);
+      setReviewData(data as NeedsReviewData);
+    } catch (err) {
+      setReviewData(null);
+      setReviewError(
+        err instanceof Error ? err.message : "دریافت فهرست نیازمند بررسی موجودی انجام نشد."
+      );
+    } finally {
+      setReviewLoading(false);
+    }
+  }
+
   async function openHistory(product: Product) {
     setHistoryProduct(product);
     setMovements([]);
@@ -671,6 +745,137 @@ export default function InventoryClient({
     setMovementDescription("");
     setMovementType("ADJUSTMENT_IN");
     setMovementProduct(product);
+  }
+
+  function renderLowStockTable(entries: NeedsReviewLowEntry[]) {
+    if (!entries.length) {
+      return <p className="p-4 text-sm text-slate-500">موردی در این گروه وجود ندارد.</p>;
+    }
+    return (
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[640px] text-right text-sm">
+          <thead className="bg-[#0d141c] text-xs text-slate-500">
+            <tr>
+              <th className="px-4 py-3">کالا</th>
+              <th className="px-4 py-3">موجودی فعلی</th>
+              <th className="px-4 py-3">حداقل موجودی</th>
+              <th className="px-4 py-3">کسری تا حداقل</th>
+              <th className="px-4 py-3">علت هشدار</th>
+              <th className="px-4 py-3">عملیات</th>
+            </tr>
+          </thead>
+          <tbody>
+            {entries.map((entry) => (
+              <tr key={entry.product.id} className="border-t border-[#222d38] text-slate-300">
+                <td className="px-4 py-3">
+                  <span className="font-bold text-white">{entry.product.name}</span>
+                  <span className="mt-1 block text-xs text-slate-500">
+                    کد: {entry.product.sku || "—"}
+                    {!entry.product.isActive && (
+                      <span className="mr-2 rounded bg-slate-500/15 px-2 py-0.5 text-slate-300">آرشیوشده</span>
+                    )}
+                  </span>
+                </td>
+                <td className="px-4 py-3">{formatNumber(entry.product.stock)} {entry.product.unit}</td>
+                <td className="px-4 py-3">{formatNumber(entry.product.minStock)} {entry.product.unit}</td>
+                <td className="px-4 py-3 text-amber-300">{formatNumber(entry.shortage)} {entry.product.unit}</td>
+                <td className="px-4 py-3 text-slate-400">{entry.reason}</td>
+                <td className="px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => void openHistory(entry.product)}
+                    className="rounded-lg border border-[#293642] px-3 py-1.5 text-xs text-slate-200 transition hover:border-green-500/40"
+                  >
+                    مشاهده جزئیات
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
+  function renderBackorderGroups(entries: NeedsReviewBackorderGroup[]) {
+    if (!entries.length) {
+      return <p className="p-4 text-sm text-slate-500">موردی در این گروه وجود ندارد.</p>;
+    }
+    return (
+      <div className="space-y-4 p-4">
+        {entries.map((entry) => (
+          <div key={entry.product.id} className="rounded-xl border border-[#222d38] bg-[#0d141c] p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="font-bold text-white">
+                  {entry.product.name}
+                  {!entry.product.isActive && (
+                    <span className="mr-2 rounded bg-slate-500/15 px-2 py-0.5 text-xs text-slate-300">آرشیوشده</span>
+                  )}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">کد: {entry.product.sku || "—"}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void openHistory(entry.product)}
+                className="rounded-lg border border-[#293642] px-3 py-1.5 text-xs text-slate-200 transition hover:border-green-500/40"
+              >
+                مشاهده جزئیات محصول
+              </button>
+            </div>
+
+            <div className="mt-3 grid gap-3 text-sm sm:grid-cols-3">
+              <p className="text-slate-400">
+                موجودی فعلی:{" "}
+                <span className="font-bold text-rose-300">
+                  {formatNumber(entry.product.stock)} {entry.product.unit}
+                </span>
+              </p>
+              <p className="text-slate-400">
+                مقدار معوق:{" "}
+                <span className="font-bold text-amber-300">
+                  {formatNumber(entry.totalOutstanding)} {entry.product.unit}
+                </span>
+              </p>
+              <p className="text-slate-400">
+                تاریخ ثبت معوق:{" "}
+                <span className="text-white">
+                  {entry.earliestCreatedAt ? formatInvoiceDate(entry.earliestCreatedAt) : "—"}
+                </span>
+              </p>
+            </div>
+            <p className="mt-2 text-xs text-slate-400">علت هشدار: {entry.reason}</p>
+
+            {entry.records.length > 0 && (
+              <div className="mt-3 overflow-x-auto">
+                <table className="w-full min-w-[560px] text-right text-xs">
+                  <thead className="text-slate-500">
+                    <tr>
+                      <th className="px-3 py-2">فاکتور مرتبط</th>
+                      <th className="px-3 py-2">مقدار درخواستی</th>
+                      <th className="px-3 py-2">تأمین‌شده</th>
+                      <th className="px-3 py-2">معوق</th>
+                      <th className="px-3 py-2">تاریخ ثبت</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {entry.records.map((record) => (
+                      <tr key={record.id} className="border-t border-[#222d38] text-slate-300">
+                        <td className="px-3 py-2 font-semibold text-white" dir="ltr">{record.invoiceNumber}</td>
+                        <td className="px-3 py-2">{formatNumber(record.requested)} {entry.product.unit}</td>
+                        <td className="px-3 py-2">{formatNumber(record.fulfilled)} {entry.product.unit}</td>
+                        <td className="px-3 py-2 text-amber-300">{formatNumber(record.outstanding)} {entry.product.unit}</td>
+                        <td className="px-3 py-2">{formatInvoiceDate(record.createdAt)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    );
   }
 
   return (
@@ -738,8 +943,9 @@ export default function InventoryClient({
         <Stat
           icon={AlertTriangle}
           label="نیازمند بررسی موجودی"
-          value={stats.lowStock}
+          value={stats.needsReview ?? stats.lowStock}
           warning
+          onClick={() => void openReview()}
         />
         <Stat
           icon={Archive}
@@ -1139,6 +1345,70 @@ export default function InventoryClient({
             onNext={backorderPaging.nextPage}
           />
         </div>
+      )}
+
+      {reviewOpen && (
+        <Modal
+          title="نیازمند بررسی موجودی"
+          onClose={() => setReviewOpen(false)}
+        >
+          {reviewLoading ? (
+            <div className="flex items-center gap-2 p-6 text-slate-400">
+              <Loader2 size={18} className="animate-spin" />
+              در حال دریافت فهرست…
+            </div>
+          ) : reviewError ? (
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-300">
+              {reviewError}
+            </div>
+          ) : reviewData ? (
+            <div className="space-y-6">
+              <p className="text-sm text-slate-400">
+                مجموع محصولات فعال نیازمند بررسی:{" "}
+                <strong className="text-white">{formatNumber(reviewData.counts.needsReviewActive)}</strong>{" "}
+                قلم (هر محصول فقط یک بار شمرده شده است؛ آرشیوشده‌ها جدا نمایش داده شده‌اند و در این مجموع نیستند.)
+              </p>
+
+              <section className="rounded-2xl border border-amber-500/20 bg-[#111820]">
+                <div className="border-b border-[#222d38] p-5">
+                  <h3 className="font-bold text-white">گروه اول: کمبود زیر حداقل موجودی</h3>
+                  <p className="mt-1 text-xs text-slate-400">
+                    موجودی فعلی کمتر یا مساوی حداقل موجودی است. تعداد فعال: {formatNumber(reviewData.counts.lowStockActive)}
+                  </p>
+                </div>
+                {renderLowStockTable(reviewData.lowStock.filter((entry) => entry.product.isActive))}
+                {reviewData.counts.lowStockArchived > 0 && (
+                  <>
+                    <h4 className="border-t border-[#222d38] px-5 py-3 text-sm font-bold text-slate-300">
+                      محصولات آرشیوشده در این گروه ({formatNumber(reviewData.counts.lowStockArchived)})
+                    </h4>
+                    {renderLowStockTable(reviewData.lowStock.filter((entry) => !entry.product.isActive))}
+                  </>
+                )}
+              </section>
+
+              <section className="rounded-2xl border border-rose-500/20 bg-[#111820]">
+                <div className="border-b border-[#222d38] p-5">
+                  <h3 className="font-bold text-white">گروه دوم: موجودی منفی و معوقات</h3>
+                  <p className="mt-1 text-xs text-slate-400">
+                    بر اساس موجودی منفی و رکوردهای کسری (Backorder) با مقدار معوق؛ تعداد فعال: {formatNumber(reviewData.counts.backorderActive)}
+                  </p>
+                </div>
+                {renderBackorderGroups(reviewData.backorderGroups.filter((entry) => entry.product.isActive))}
+                {reviewData.counts.backorderArchived > 0 && (
+                  <>
+                    <h4 className="border-t border-[#222d38] px-5 py-3 text-sm font-bold text-slate-300">
+                      محصولات آرشیوشده در این گروه ({formatNumber(reviewData.counts.backorderArchived)})
+                    </h4>
+                    {renderBackorderGroups(reviewData.backorderGroups.filter((entry) => !entry.product.isActive))}
+                  </>
+                )}
+              </section>
+            </div>
+          ) : (
+            <p className="p-6 text-sm text-slate-500">اطلاعاتی برای نمایش وجود ندارد.</p>
+          )}
+        </Modal>
       )}
 
       {modalOpen && (
@@ -1678,14 +1948,16 @@ function Stat({
   label,
   value,
   warning = false,
+  onClick,
 }: {
   icon: typeof Package;
   label: string;
   value: number;
   warning?: boolean;
+  onClick?: () => void;
 }) {
-  return (
-    <div className="rounded-2xl border border-[#222d38] bg-[#111820] p-5">
+  const content = (
+    <>
       <div className="flex items-center justify-between">
         <span className="text-sm text-slate-400">{label}</span>
 
@@ -1698,6 +1970,25 @@ function Stat({
       <p className="mt-4 text-2xl font-bold text-white">
         {formatNumber(value)}
       </p>
-    </div>
+    </>
+  );
+
+  if (!onClick) {
+    return (
+      <div className="rounded-2xl border border-[#222d38] bg-[#111820] p-5">
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title="مشاهده فهرست نیازمند بررسی موجودی"
+      className="rounded-2xl border border-[#222d38] bg-[#111820] p-5 text-right transition hover:border-amber-500/50"
+    >
+      {content}
+    </button>
   );
 }

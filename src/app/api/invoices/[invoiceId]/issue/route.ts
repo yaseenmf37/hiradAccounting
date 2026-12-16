@@ -20,11 +20,19 @@ function serializeInvoice(invoice: {
 }
 
 function logStep(stage: string, data?: Record<string, unknown>) {
+  if (process.env.NODE_ENV === "production") return;
   console.log(`[ISSUE_INVOICE][${stage}]`, JSON.stringify(data ?? {}));
 }
 
 function logError(stage: string, error: unknown, context?: Record<string, unknown>) {
   const err = error as Error & { code?: string; meta?: Record<string, unknown> };
+  if (process.env.NODE_ENV === "production") {
+    console.error(`[ISSUE_INVOICE][${stage}][ERROR]`, JSON.stringify({
+      name: err?.name ?? "Unknown",
+      code: err?.code ?? undefined,
+    }));
+    return;
+  }
   console.error(`[ISSUE_INVOICE][${stage}][ERROR]`, JSON.stringify({
     ...context,
     name: err?.name ?? "Unknown",

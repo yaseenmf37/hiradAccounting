@@ -7,15 +7,24 @@ import { configureDevelopmentDatabaseEnvironment } from "../scripts/development-
 
 const originalDirectory = process.cwd();
 const originalEnvironment = Object.fromEntries(
-  ["NODE_ENV", "HIRAD_DATABASE_ENV", "DATABASE_URL", "DIRECT_URL"].map((key) => [
-    key,
-    process.env[key],
-  ]),
+  [
+    "NODE_ENV",
+    "HIRAD_DATABASE_ENV",
+    "DATABASE_URL",
+    "DIRECT_URL",
+    "HIRAD_TEST_DATABASE_URL",
+    "HIRAD_TEST_DATA_DIRECTORY",
+    "VERCEL",
+    "VERCEL_ENV",
+  ].map((key) => [key, process.env[key]]),
 );
 
-function inTemporaryDirectory(callback, { development = true, sameTarget = false } = {}) {
+function inTemporaryDirectory(
+  callback,
+  { development = true, sameTarget = false, sameSupabaseProject = false } = {},
+) {
   const directory = mkdtempSync(path.join(os.tmpdir(), "hirad-db-env-"));
-  const productionPooler = "postgresql://postgres.prodref:secret@aws-0-region.pooler.supabase.com:6543/postgres";
+  const productionPooler = "postgresql://postgres.prodref:secret@aws-0-region.pooler.supabase.com:5432/postgres";
   const productionDirect = "postgresql://postgres:secret@db.prodref.supabase.co:5432/postgres";
   writeFileSync(
     path.join(directory, ".env"),
@@ -24,10 +33,14 @@ function inTemporaryDirectory(callback, { development = true, sameTarget = false
   if (development) {
     const developmentPooler = sameTarget
       ? productionPooler
-      : "postgresql://postgres.devref:secret@aws-0-region.pooler.supabase.com:6543/postgres";
+      : sameSupabaseProject
+        ? "postgresql://postgres.prodref:secret@aws-0-region.pooler.supabase.com:6543/postgres?pgbouncer=true"
+        : "postgresql://postgres.devref:secret@aws-0-region.pooler.supabase.com:6543/postgres";
     const developmentDirect = sameTarget
       ? productionDirect
-      : "postgresql://postgres:secret@db.devref.supabase.co:5432/postgres";
+      : sameSupabaseProject
+        ? productionDirect
+        : "postgresql://postgres:secret@db.devref.supabase.co:5432/postgres";
     writeFileSync(
       path.join(directory, ".env.development.local"),
       `HIRAD_DATABASE_ENV=development\nDATABASE_URL="${developmentPooler}"\nDIRECT_URL="${developmentDirect}"\n`,
@@ -47,6 +60,28 @@ function restoreEnvironment() {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
   }
+}
+
+function configureTestDatabase(directory) {
+  const dataDirectory = mkdtempSync(
+    path.join(directory, "hirad-accounting-pg-test-"),
+  );
+  const databaseName = "hirad_test_unit";
+  const port = 55439;
+  writeFileSync(path.join(dataDirectory, "PG_VERSION"), "17\n");
+  writeFileSync(
+    path.join(dataDirectory, "hirad-test-cluster.marker"),
+    `${databaseName}:${port}\n`,
+  );
+  writeFileSync(
+    path.join(dataDirectory, "postmaster.pid"),
+    `1234\n${dataDirectory}\n1700000000\n${port}\n${dataDirectory}\n127.0.0.1\n`,
+  );
+  process.env.HIRAD_DATABASE_ENV = "test";
+  process.env.HIRAD_TEST_DATABASE_URL =
+    `postgresql://hirad_test_admin:test-only@127.0.0.1:${port}/${databaseName}`;
+  process.env.HIRAD_TEST_DATA_DIRECTORY = dataDirectory;
+  return { dataDirectory, databaseName, port };
 }
 
 test("development config allows DATABASE_URL and DIRECT_URL to target different projects", () => {
@@ -74,9 +109,51 @@ test("development config refuses missing local env and production-equivalent tar
   );
   restoreEnvironment();
   inTemporaryDirectory(
-    () => assert.throws(configureDevelopmentDatabaseEnvironment, /same database target as \.env/),
+    () => assert.throws(
+      configureDevelopmentDatabaseEnvironment,
+      /same database target or Supabase project as \.env/,
+    ),
     { sameTarget: true },
   );
+  restoreEnvironment();
+});
+
+test("development config refuses the same Supabase project across pooler endpoints", () => {
+  restoreEnvironment();
+  inTemporaryDirectory(
+    () => assert.throws(
+      configureDevelopmentDatabaseEnvironment,
+      /same database target or Supabase project as \.env/,
+    ),
+    { sameSupabaseProject: true },
+  );
+  restoreEnvironment();
+});
+
+test("test database mode only accepts a separately marked local PostgreSQL cluster", () => {
+  restoreEnvironment();
+  inTemporaryDirectory(() => {
+    const target = configureTestDatabase(process.cwd());
+    configureDevelopmentDatabaseEnvironment();
+    assert.equal(process.env.DATABASE_URL, process.env.HIRAD_TEST_DATABASE_URL);
+    assert.equal(process.env.DIRECT_URL, process.env.HIRAD_TEST_DATABASE_URL);
+
+    process.env.DATABASE_URL =
+      "postgresql://postgres.live:secret@db.prodref.supabase.co:5432/postgres";
+    assert.throws(
+      configureDevelopmentDatabaseEnvironment,
+      /DATABASE_URL conflicts with the explicit isolated test target/,
+    );
+
+    process.env.DATABASE_URL = process.env.HIRAD_TEST_DATABASE_URL;
+    process.env.HIRAD_TEST_DATABASE_URL =
+      `postgresql://hirad_test_admin:test-only@localhost:${target.port}/${target.databaseName}`;
+    assert.throws(
+      configureDevelopmentDatabaseEnvironment,
+      /not a permitted isolated test target/,
+    );
+
+  });
   restoreEnvironment();
 });
 

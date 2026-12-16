@@ -28,6 +28,7 @@ import {
   Printer,
 } from "lucide-react";
 import DatePicker from "react-multi-date-picker";
+import { formatInvoiceDate } from "@/lib/invoice-dates";
 import { formatMoney } from "@/lib/currency";
 import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
@@ -1296,7 +1297,7 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
                             {invoice.type === "SALE" ? "فروش" : "خرید"} · {invoice.invoiceNumber}
                           </span>
                           <span className="mt-1 block text-xs text-slate-400">
-                            {new Date(invoice.invoiceDate).toLocaleDateString("fa-IR-u-ca-persian")}
+                            {formatInvoiceDate(invoice.invoiceDate)}
                           </span>
                         </span>
                         <span className={`text-sm font-semibold ${BigInt(invoice.balanceDue) > 0n ? "text-amber-400" : "text-green-400"}`}>
@@ -1454,7 +1455,7 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
           {ledgerData.entries.map((entry) => (
             <tr key={entry.id} className="text-slate-300">
               <td className="whitespace-nowrap p-3">
-                {new Date(entry.date).toLocaleDateString("fa-IR-u-ca-persian")}
+                {formatInvoiceDate(entry.date)}
               </td>
               <td className="p-3">
                 <p>{entry.title}</p>
@@ -1550,7 +1551,7 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
     <div className="space-y-4">
       <div className="grid gap-3 text-sm sm:grid-cols-2">
         <p className="text-slate-400">
-          تاریخ: <span className="text-white">{new Date(ledgerInvoiceDetail.invoiceDate).toLocaleDateString("fa-IR-u-ca-persian")}</span>
+          تاریخ: <span className="text-white">{formatInvoiceDate(ledgerInvoiceDetail.invoiceDate)}</span>
         </p>
         <p className="text-slate-400">
           وضعیت: <span className="text-white">{ledgerInvoiceDetail.status === "ISSUED" ? "صادرشده" : ledgerInvoiceDetail.status === "DRAFT" ? "پیش‌نویس" : "لغوشده"}</span>
@@ -1576,7 +1577,7 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
               <tr key={item.id} className="text-slate-300">
                 <td className="p-3 text-slate-500">{new Intl.NumberFormat("fa-IR").format(index + 1)}</td>
                 <td className="p-3 text-white">{item.product.name}</td>
-                <td className="p-3">{new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(Number(item.quantity))} {item.product.unit}</td>
+                <td className="p-3">{new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 0 }).format(Number(item.quantity))} {item.product.unit}</td>
                 <td className="p-3">{formatLedgerAmount(item.unitPrice)}</td>
                 <td className="p-3">{formatLedgerAmount(item.total)}</td>
               </tr>
@@ -1607,9 +1608,9 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
             </p>
             {payment.description && <p className="mt-1 text-xs text-slate-400">شرح: {payment.description}</p>}
             {payment.checkNumber && <p className="mt-1 text-xs text-slate-400">شماره چک: {payment.checkNumber}</p>}
-            {payment.checkIssuedAt && <p className="mt-1 text-xs text-slate-400">تاریخ صدور: {new Date(payment.checkIssuedAt).toLocaleDateString("fa-IR-u-ca-persian")}</p>}
-            {payment.checkDueAt && <p className="mt-1 text-xs text-slate-400">تاریخ سررسید: {new Date(payment.checkDueAt).toLocaleDateString("fa-IR-u-ca-persian")}</p>}
-            {payment.checkClearedAt && <p className="mt-1 text-xs text-slate-400">تاریخ واقعی پاس‌شدن: {new Date(payment.checkClearedAt).toLocaleDateString("fa-IR-u-ca-persian")}</p>}
+            {payment.checkIssuedAt && <p className="mt-1 text-xs text-slate-400">تاریخ صدور: {formatInvoiceDate(payment.checkIssuedAt)}</p>}
+            {payment.checkDueAt && <p className="mt-1 text-xs text-slate-400">تاریخ سررسید: {formatInvoiceDate(payment.checkDueAt)}</p>}
+            {payment.checkClearedAt && <p className="mt-1 text-xs text-slate-400">تاریخ واقعی پاس‌شدن: {formatInvoiceDate(payment.checkClearedAt)}</p>}
             {payment.payableTo && <p className="mt-1 text-xs text-slate-400">در وجه: {payment.payableTo}</p>}
             {payment.destinationDetails && <p className="mt-1 text-xs text-slate-400">مقصد: {payment.destinationDetails}</p>}
           </div>
@@ -1623,7 +1624,7 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
 )}
 <section className="print-only" dir="rtl">
   <h1>فهرست مخاطبین</h1>
-  <p>تاریخ چاپ: {new Intl.DateTimeFormat("fa-IR").format(new Date())}</p>
+  <p>تاریخ چاپ: {formatInvoiceDate(new Date())}</p>
   <table className="print-invoice-table">
     <thead>
       <tr>
