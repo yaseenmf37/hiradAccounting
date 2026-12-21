@@ -13,10 +13,12 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [offlineNotice, setOfflineNotice] = useState("");
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
+    setOfflineNotice("");
     setLoading(true);
     let serverAuthenticated = false;
 
@@ -53,8 +55,8 @@ export default function LoginPage() {
           password
         );
         if (!offlineCredentialReady) {
-          console.warn(
-            "The authenticated password does not unlock this account's existing offline key. Local data was left unchanged."
+          setOfflineNotice(
+            "ورود آنلاین انجام شد، اما رمز فعلی کلید آفلاین قبلی را باز نکرد. اطلاعات آفلاین و صف عملیات بدون تغییر باقی مانده‌اند."
           );
         }
       }
@@ -144,6 +146,11 @@ export default function LoginPage() {
             {error && (
               <div role="alert" className="rounded-xl border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-400">
                 {error}
+              </div>
+            )}
+            {offlineNotice && (
+              <div role="status" className="rounded-xl border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-300">
+                {offlineNotice}
               </div>
             )}
 

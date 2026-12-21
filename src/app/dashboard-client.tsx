@@ -364,7 +364,8 @@ export default function DashboardClient({
     });
 
     const account = getOfflineAccountKey(user.id, business.id);
-    void saveOfflineAuthorization(account, {
+    if (isOfflineWorkspaceUnlocked(account)) {
+      void saveOfflineAuthorization(account, {
         version: 1,
         capturedAt: new Date().toISOString(),
         userId: user.id,
@@ -384,9 +385,10 @@ export default function DashboardClient({
           processReturns: false,
           clearChecks: false,
         },
-    }).catch((error: unknown) => {
-      console.error("Offline authorization snapshot could not be saved:", error);
-    });
+      }).catch((error: unknown) => {
+        console.error("Offline authorization snapshot could not be saved:", error);
+      });
+    }
 
     const controller = new AbortController();
     queueMicrotask(() => {

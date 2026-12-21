@@ -428,6 +428,27 @@ test("offline authorization denies missing, stale, super-admin, and restricted c
   );
 });
 
+test("locked workspace does not save authorization snapshots", async () => {
+  storage.lockOfflineWorkspace(userId, businessId);
+  assert.equal(
+    storage.isOfflineWorkspaceUnlocked(account),
+    false,
+  );
+  await assert.rejects(
+    storage.saveOfflineAuthorization(account, ownerAuthorization),
+    /کلید آفلاین باز نیست/,
+  );
+  await assert.rejects(
+    storage.loadOfflineAuthorization(account),
+    /کلید آفلاین باز نیست/,
+  );
+  assert.equal(
+    await storage.verifyOfflineUnlockCredential(userId, businessId, password),
+    true,
+  );
+  await storage.saveOfflineAuthorization(account, ownerAuthorization);
+});
+
 test("encrypted authorization reload and Outbox path allowlist fail closed", async () => {
   assert.deepEqual(
     await storage.loadOfflineAuthorization(account),
