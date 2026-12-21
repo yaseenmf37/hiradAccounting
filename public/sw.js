@@ -1,5 +1,7 @@
-const STATIC_CACHE = "hirad-static-v5";
-const OFFLINE_CACHE = "hirad-offline-v5";
+importScripts("/offline-runtime-assets.js");
+
+const STATIC_CACHE = "hirad-static-v6";
+const OFFLINE_CACHE = "hirad-offline-v6";
 const OFFLINE_PAGE = "/offline.html";
 const OFFLINE_WORKSPACE = "/offline-workspace";
 
@@ -7,11 +9,7 @@ self.addEventListener("install", (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(OFFLINE_CACHE);
     await cache.add(OFFLINE_PAGE);
-    try {
-      await cacheOfflineShell();
-    } catch (error) {
-      console.error("Offline dashboard shell could not be cached:", error);
-    }
+    await cacheOfflineShell();
   })());
 });
 
@@ -74,10 +72,47 @@ async function cacheOfflineShell() {
   const offlineCache = await caches.open(OFFLINE_CACHE);
   await offlineCache.put(OFFLINE_WORKSPACE, response.clone());
   const markup = await response.text();
-  const shellAssets = [
-    ...markup.matchAll(/(?:src|href)="([^"]*\/_next\/static\/[^"]+)"/g),
-  ].map((match) => match[1]);
-  const uniqueAssets = [...new Set([...shellAssets, ...manifest.assets])];
+  const discovery = globalThis.HiradOfflineAssetDiscovery;
+  if (!discovery) {
+    throw new Error("Offline runtime asset discovery could not be loaded.");
+  }
+
+  const workspaceUrl = new URL(OFFLINE_WORKSPACE, self.location.origin).toString();
+  let uniqueAssets = discovery.uniqueAssetUrls([
+    ...discovery.extractHtmlAssetUrls(
+      markup,
+      workspaceUrl,
+      self.location.origin,
+    ),
+    ...manifest.assets,
+  ]);
+
+  const cssAssets = uniqueAssets.filter(
+    (asset) => new URL(asset, self.location.origin).pathname.endsWith(".css"),
+  );
+  const cssMediaAssets = [];
+  for (const cssAsset of cssAssets) {
+    const cssUrl = new URL(cssAsset, self.location.origin);
+    const cssResponse = await fetch(cssUrl, { cache: "no-store" });
+    if (!cssResponse.ok) {
+      throw new Error(
+        `Offline asset failed: ${cssAsset} (HTTP ${cssResponse.status})`,
+      );
+    }
+    const cssText = await cssResponse.text();
+    cssMediaAssets.push(
+      ...discovery.extractCssAssetUrls(
+        cssText,
+        cssUrl.toString(),
+        self.location.origin,
+      ),
+    );
+  }
+  uniqueAssets = discovery.uniqueAssetUrls([
+    ...uniqueAssets,
+    ...cssMediaAssets,
+  ]);
+
   let nextAssetIndex = 0;
   const workerCount = Math.min(6, uniqueAssets.length);
 
@@ -87,7 +122,9 @@ async function cacheOfflineShell() {
         const asset = uniqueAssets[nextAssetIndex++];
         const assetResponse = await fetch(asset, { cache: "no-store" });
         if (!assetResponse.ok) {
-          throw new Error(`Offline asset failed: ${asset}`);
+          throw new Error(
+            `Offline asset failed: ${asset} (HTTP ${assetResponse.status})`,
+          );
         }
         const assetCache = asset.startsWith("/_next/static/")
           ? await caches.open(STATIC_CACHE)

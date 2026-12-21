@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import vm from "node:vm";
 import { generateOfflineAssetManifest } from "../scripts/generate-offline-asset-manifest.mjs";
+
+function awaitFileText() {
+  return readFileSync(
+    new URL("../public/offline-runtime-assets.js", import.meta.url),
+    "utf8",
+  );
+}
 
 test("offline asset manifest includes build assets and public files but not the service worker", async () => {
   const projectDirectory = await mkdtemp(
@@ -47,6 +56,10 @@ test("offline asset manifest includes build assets and public files but not the 
     await writeFile(path.join(projectDirectory, "public", "icon-192.png"), "icon");
     await writeFile(path.join(projectDirectory, "public", "sw.js"), "worker");
     await writeFile(
+      path.join(projectDirectory, "public", "offline-runtime-assets.js"),
+      "runtime",
+    );
+    await writeFile(
       path.join(projectDirectory, "public", "offline-assets.json"),
       JSON.stringify({ buildId: "stale-build", assets: ["/stale.js"] }),
     );
@@ -57,12 +70,8 @@ test("offline asset manifest includes build assets and public files but not the 
     );
 
     assert.equal(manifest.buildId, "build-123");
-    assert.deepEqual(manifest.assets, [
-      "/_next/static/chunks/contacts.js",
-      "/_next/static/media/font.woff2",
-      "/icon-192.png",
-    ]);
-    assert.equal(result.assetCount, 3);
+    assert.deepEqual(manifest.assets, ["/icon-192.png"]);
+    assert.equal(result.assetCount, 1);
     assert.equal(
       result.manifestPath,
       path.join(projectDirectory, "public", "offline-assets.json"),
@@ -70,8 +79,6 @@ test("offline asset manifest includes build assets and public files but not the 
     assert.equal(new Set(manifest.assets).size, manifest.assets.length);
     assert.equal(
       manifest.assets.every((asset) =>
-        asset.startsWith("/_next/static/chunks/") ||
-        asset.startsWith("/_next/static/media/") ||
         asset.startsWith("/icon-")
       ),
       true,
@@ -108,9 +115,30 @@ test("service worker fetches the public offline manifest and uses versioned cach
 
   assert.match(serviceWorker, /fetch\("\/offline-assets\.json"/);
   assert.match(serviceWorker, /Offline asset manifest returned \$\{manifestResponse\.status\} for \/offline-assets\.json/);
-  assert.match(serviceWorker, /const STATIC_CACHE = "hirad-static-v5"/);
-  assert.match(serviceWorker, /const OFFLINE_CACHE = "hirad-offline-v5"/);
+  assert.match(serviceWorker, /const STATIC_CACHE = "hirad-static-v6"/);
+  assert.match(serviceWorker, /const OFFLINE_CACHE = "hirad-offline-v6"/);
   assert.doesNotMatch(serviceWorker, /\/_next\/static\/offline-assets\.json/);
+});
+
+test("failed asset install rejects and does not activate or delete old caches", async () => {
+  const serviceWorker = await readFile(
+    new URL("../public/sw.js", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(serviceWorker, /await cacheOfflineShell\(\);/);
+  assert.match(serviceWorker, /self\.addEventListener\("activate"/);
+  assert.doesNotMatch(serviceWorker, /catch\s*\(error\)\s*\{[\s\S]*cacheOfflineShell/);
+  assert.match(
+    serviceWorker,
+    /Offline asset failed: \$\{asset\} \(HTTP \$\{assetResponse\.status\}\)/,
+  );
+  assert.doesNotMatch(
+    serviceWorker
+      .slice(serviceWorker.indexOf('self.addEventListener("install"'))
+      .slice(0, serviceWorker.indexOf('self.addEventListener("activate"')),
+    /caches\.delete/,
+  );
 });
 
 test("persistent storage uses a guarded user-triggered request", async () => {
@@ -127,4 +155,73 @@ test("persistent storage uses a guarded user-triggered request", async () => {
   assert.match(controls, /persistentStorageRequested\.current/);
   assert.match(controls, /محافظت از داده آفلاین/);
   assert.match(controls, /مجوز پایدار رد شد/);
+});
+
+test("runtime discovery extracts deduplicated same-origin HTML and CSS assets", () => {
+  const source = awaitFileText();
+  const context = vm.createContext({
+    URL,
+    globalThis: {},
+  });
+  context.globalThis = context;
+  vm.runInContext(source, context);
+  const discovery = context.HiradOfflineAssetDiscovery;
+
+  const html = `
+    <script src="/_next/static/immutable/chunks/app.js"></script>
+    <link rel="stylesheet" href="/_next/static/immutable/chunks/app.css">
+    <script src="https://cdn.example.com/external.js"></script>
+  `;
+  assert.deepEqual(
+    Array.from(discovery.extractHtmlAssetUrls(
+      html,
+      "https://hirad.example/offline-workspace",
+      "https://hirad.example",
+    )),
+    [
+      "/_next/static/immutable/chunks/app.js",
+      "/_next/static/immutable/chunks/app.css",
+    ],
+  );
+
+  const css = `
+    @font-face { src: url("../media/app.woff2") format("woff2"); }
+    .icon { background: url('/_next/static/immutable/media/icon.svg'); }
+  `;
+  assert.deepEqual(
+    Array.from(discovery.extractCssAssetUrls(
+      css,
+      "https://hirad.example/_next/static/immutable/chunks/app.css",
+      "https://hirad.example",
+    )),
+    [
+      "/_next/static/immutable/media/app.woff2",
+      "/_next/static/immutable/media/icon.svg",
+    ],
+  );
+});
+
+test("runtime discovery rejects external and non-asset URLs", () => {
+  const source = awaitFileText();
+  const context = vm.createContext({ URL, globalThis: {} });
+  context.globalThis = context;
+  vm.runInContext(source, context);
+  const discovery = context.HiradOfflineAssetDiscovery;
+
+  assert.equal(
+    discovery.normalizeAssetUrl(
+      "https://cdn.example.com/font.woff2",
+      "https://hirad.example/offline-workspace",
+      "https://hirad.example",
+    ),
+    null,
+  );
+  assert.equal(
+    discovery.normalizeAssetUrl(
+      "data:font/woff2;base64,AAAA",
+      "https://hirad.example/offline-workspace",
+      "https://hirad.example",
+    ),
+    null,
+  );
 });
