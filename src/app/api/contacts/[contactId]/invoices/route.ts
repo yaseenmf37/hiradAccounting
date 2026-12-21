@@ -109,6 +109,7 @@ export async function GET(request: Request, context: RouteContext) {
       total: bigint;
       paidAmount: bigint;
       discountAmount: bigint;
+      creditAppliedAmount: bigint;
       balanceDue: bigint;
       paymentMethods: PaymentMethodSummary[];
     }[]>`
@@ -157,6 +158,13 @@ export async function GET(request: Request, context: RouteContext) {
         ) returns
         GROUP BY returns."invoiceId"
       ),
+      credit_totals AS (
+        SELECT "invoiceId", SUM("amount") AS amount
+        FROM "CustomerCreditApplication"
+        WHERE "businessId" = ${user.business.id}
+          AND "status" = 'ACTIVE'
+        GROUP BY "invoiceId"
+      ),
       invoice_balances AS (
         SELECT
           i."id",
@@ -166,13 +174,16 @@ export async function GET(request: Request, context: RouteContext) {
           i."total",
           COALESCE(pt."paidAmount", 0) AS "paidAmount",
           COALESCE(pt."discountAmount", 0) AS "discountAmount",
-          i."total" - COALESCE(pt."paidAmount", 0)
+          COALESCE(ct.amount, 0) AS "creditAppliedAmount",
+          GREATEST(i."total" - COALESCE(pt."paidAmount", 0)
             - COALESCE(pt."discountAmount", 0)
-            - COALESCE(rt.amount, 0) AS "balanceDue",
+            - COALESCE(rt.amount, 0)
+            - COALESCE(ct.amount, 0), 0) AS "balanceDue",
           COALESCE(pt."paymentMethods", '[]'::jsonb) AS "paymentMethods"
         FROM "Invoice" i
         LEFT JOIN payment_totals pt ON pt."invoiceId" = i."id"
         LEFT JOIN return_totals rt ON rt."invoiceId" = i."id"
+        LEFT JOIN credit_totals ct ON ct."invoiceId" = i."id"
         WHERE i."businessId" = ${user.business.id}
           AND i."contactId" = ${contactId}
           AND i."status" = 'ISSUED'
@@ -203,6 +214,7 @@ export async function GET(request: Request, context: RouteContext) {
         total: invoice.total.toString(),
         paidAmount: invoice.paidAmount.toString(),
         discountAmount: invoice.discountAmount.toString(),
+        creditAppliedAmount: invoice.creditAppliedAmount.toString(),
         balanceDue: invoice.balanceDue.toString(),
       })),
       nextCursor,

@@ -58,6 +58,10 @@ button {
     display: none !important;
   }
 
+  body.printing-ledger .print-only:not(.print-ledger-root) {
+    display: none !important;
+  }
+
   body * {
     visibility: hidden !important;
   }
@@ -76,6 +80,46 @@ button {
     color: #111 !important;
     background: #fff !important;
     font: 12px Tahoma, Arial, sans-serif;
+  }
+
+  .print-ledger-root {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    min-height: 297mm;
+    padding: 9mm !important;
+    font: 11px Tahoma, Arial, sans-serif;
+  }
+
+  .print-ledger-title {
+    margin: 0 0 5mm;
+    text-align: center;
+    font-size: 16px;
+  }
+
+  .print-ledger-customer,
+  .print-ledger-summary {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2mm 6mm;
+    margin-bottom: 4mm;
+    padding: 3mm;
+    border: 1px solid #777;
+  }
+
+  .print-ledger-customer p,
+  .print-ledger-summary p {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .print-ledger-count {
+    margin-top: 3mm;
+    text-align: left;
+  }
+
+  .print-ledger-root .print-invoice-table {
+    margin-top: 0;
   }
 
   .print-invoice-root,

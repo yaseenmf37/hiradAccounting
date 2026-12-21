@@ -4,6 +4,7 @@ import { PaymentStatus } from "@prisma/client";
 import { z } from "zod";
 import { getCurrentUser } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { reverseCreditsForPayments } from "@/lib/customer-credit";
 
 const cancelSchema = z.object({
   reason: z.string().trim().min(3).max(500),
@@ -68,6 +69,21 @@ export async function POST(request: NextRequest, context: RouteContext) {
         if (updatedGroup.count === 0) {
           throw new Error("PAYMENT_ALREADY_CANCELLED");
         }
+        const cancelledPayments = await tx.payment.findMany({
+          where: {
+            paymentGroupId: payment.paymentGroupId,
+            businessId: user.business!.id,
+            status: PaymentStatus.CANCELLED,
+            cancelledAt: { not: null },
+          },
+          select: { id: true },
+        });
+        await reverseCreditsForPayments(
+          tx,
+          user.business!.id,
+          cancelledPayments.map((item) => item.id),
+          parsed.data.reason,
+        );
         const groupResult = await tx.payment.findFirstOrThrow({
           where: {
             id: paymentId,
@@ -93,6 +109,12 @@ export async function POST(request: NextRequest, context: RouteContext) {
       if (updated.count !== 1) {
         throw new Error("PAYMENT_ALREADY_CANCELLED");
       }
+      await reverseCreditsForPayments(
+        tx,
+        user.business!.id,
+        [paymentId],
+        parsed.data.reason,
+      );
 
       return tx.payment.findFirstOrThrow({
         where: {

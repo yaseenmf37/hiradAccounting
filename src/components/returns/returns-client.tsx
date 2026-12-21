@@ -11,6 +11,11 @@ import { formatInvoiceDate, invoiceDateToDay } from "@/lib/invoice-dates";
 import { formatMoney } from "@/lib/currency";
 import useDebouncedValue from "@/hooks/use-debounced-value";
 import ReturnPrintView, { type ReturnPrintData } from "./return-print-view";
+import {
+  getCachedEndpointCollection,
+  getOfflineAccountKey,
+  isOfflineWorkspaceUnlocked,
+} from "@/lib/offline-storage";
 
 type CurrencyUnit = "RIAL" | "TOMAN";
 type ReturnTypeFilter = "ALL" | "SALE" | "PURCHASE";
@@ -105,9 +110,13 @@ function refundBadge(entry: ReturnListItem) {
 
 export default function ReturnsClient({
   currencyUnit,
+  userId,
+  businessId,
   onOpenInvoice,
 }: {
   currencyUnit: CurrencyUnit;
+  userId: string;
+  businessId: string;
   onOpenInvoice: (request: { id: string; type: "SALE" | "PURCHASE" }) => void;
 }) {
   const [typeFilter, setTypeFilter] = useState<ReturnTypeFilter>("ALL");
@@ -152,12 +161,42 @@ export default function ReturnsClient({
       setReturns(Array.isArray(data.returns) ? data.returns : []);
       setHasNextPage(Boolean(data.hasNextPage));
     } catch (err) {
+      if (!navigator.onLine || err instanceof TypeError) {
+        try {
+          const account = getOfflineAccountKey(userId, businessId);
+          if (!isOfflineWorkspaceUnlocked(account)) {
+            throw new Error("برای مشاهده مرجوعی‌های ذخیره‌شده، قفل محلی حساب را باز کنید.");
+          }
+          const cached = await getCachedEndpointCollection(
+            account,
+            "/api/returns",
+            "returns",
+          ) as ReturnListItem[];
+          const filtered = cached
+            .filter((entry) =>
+              typeFilter === "ALL" || entry.type === typeFilter,
+            )
+            .filter((entry) => {
+              const query = debouncedSearch.trim().toLocaleLowerCase();
+              return !query ||
+                `${entry.returnNumber} ${entry.invoiceNumber} ${entry.contactName}`
+                  .toLocaleLowerCase()
+                  .includes(query);
+            });
+          setReturns(filtered.slice(0, limit));
+          setHasNextPage(filtered.length > limit);
+          setError("");
+          return;
+        } catch (cacheError) {
+          console.error("Offline returns load failed:", cacheError);
+        }
+      }
       setError(err instanceof Error ? err.message : "خطای غیرمنتظره رخ داد.");
       setReturns([]);
     } finally {
       setLoading(false);
     }
-  }, [typeFilter, debouncedSearch, fromDate, toDate, limit]);
+  }, [typeFilter, debouncedSearch, fromDate, toDate, limit, userId, businessId]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- loadReturns performs the initial fetch and manages loading state

@@ -40,6 +40,47 @@ function parseDayStart(raw: string | null): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+function parseReturnCursor(raw: string | null): {
+  createdAt: Date;
+  id: string;
+  type: "SALE" | "PURCHASE";
+} | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as {
+      createdAt?: unknown;
+      id?: unknown;
+      type?: unknown;
+    };
+    if (
+      typeof parsed.createdAt !== "string" ||
+      typeof parsed.id !== "string" ||
+      (parsed.type !== "SALE" && parsed.type !== "PURCHASE")
+    ) {
+      return null;
+    }
+    const createdAt = new Date(parsed.createdAt);
+    if (Number.isNaN(createdAt.getTime())) return null;
+    return { createdAt, id: parsed.id, type: parsed.type };
+  } catch {
+    return null;
+  }
+}
+
+function createReturnCursor(returnItem: {
+  id: string;
+  createdAt: Date;
+  type: "SALE" | "PURCHASE";
+}) {
+  return Buffer.from(
+    JSON.stringify({
+      createdAt: returnItem.createdAt.toISOString(),
+      id: returnItem.id,
+      type: returnItem.type,
+    }),
+  ).toString("base64url");
+}
+
 export async function GET(request: NextRequest) {
   await connection();
 
@@ -69,6 +110,22 @@ export async function GET(request: NextRequest) {
     const toStart = parseDayStart(params.get("to"));
     const toExclusive = toStart ? new Date(toStart.getTime() + 24 * 60 * 60 * 1000) : null;
     const limit = parseLimit(params.get("limit"));
+    const cursor = parseReturnCursor(params.get("cursor"));
+    if (params.has("cursor") && !cursor) {
+      return NextResponse.json(
+        { message: "موقعیت صفحه‌بندی مرجوعی‌ها معتبر نیست." },
+        { status: 400 },
+      );
+    }
+
+    const cursorFilter: Prisma.SalesReturnWhereInput | null = cursor
+      ? {
+          OR: [
+            { createdAt: { lt: cursor.createdAt } },
+            { createdAt: cursor.createdAt, id: { lt: cursor.id } },
+          ],
+        }
+      : null;
 
     const createdAtFilter: Prisma.DateTimeFilter | undefined =
       from || toExclusive
@@ -104,6 +161,7 @@ export async function GET(request: NextRequest) {
         ? prisma.salesReturn.findMany({
             where: {
               businessId,
+              ...(cursorFilter ?? {}),
               ...(createdAtFilter ? { createdAt: createdAtFilter } : {}),
               invoice: { is: invoiceFilter },
               ...(search ? { OR: [returnNumberFilter, { invoice: { is: invoiceFilter } }] } : {}),
@@ -121,6 +179,7 @@ export async function GET(request: NextRequest) {
         ? prisma.purchaseReturn.findMany({
             where: {
               businessId,
+              ...(cursorFilter as Prisma.PurchaseReturnWhereInput | undefined),
               ...(createdAtFilter ? { createdAt: createdAtFilter } : {}),
               invoice: { is: invoiceFilter },
               ...(search ? { OR: [returnNumberFilter, { invoice: { is: invoiceFilter } }] } : {}),
@@ -192,9 +251,20 @@ export async function GET(request: NextRequest) {
       return byDate !== 0 ? byDate : b.id.localeCompare(a.id);
     });
 
+    const pageItems = merged.slice(0, limit);
+    const lastItem = pageItems.at(-1);
+    const nextCursor =
+      merged.length > limit && lastItem
+        ? createReturnCursor({
+            id: lastItem.id,
+            createdAt: new Date(lastItem.createdAt),
+            type: lastItem.type,
+          })
+        : null;
     return NextResponse.json({
-      returns: merged.slice(0, limit),
-      hasNextPage: merged.length > limit,
+      returns: pageItems,
+      hasNextPage: nextCursor !== null,
+      nextCursor,
     });
   } catch (error) {
     console.error("GET /api/returns:", error);

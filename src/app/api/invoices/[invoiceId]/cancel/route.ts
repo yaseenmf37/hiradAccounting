@@ -6,6 +6,7 @@ import {
 import { getCurrentUser } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { addInventoryStock, reconcileNegativeStockBackorders } from "@/lib/inventory";
+import { reverseApplicationsForInvoice } from "@/lib/customer-credit";
 
 type RouteContext = {
   params: Promise<{ invoiceId: string }>;
@@ -432,6 +433,13 @@ async function handleInvoiceAction(
             }
           }
         }
+
+        await reverseApplicationsForInvoice(
+          tx,
+          businessId,
+          invoice.id,
+          `فاکتور ${invoice.invoiceNumber} لغو شد.`,
+        );
 
         const cancelled = await tx.invoice.updateMany({
           where: {

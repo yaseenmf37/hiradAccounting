@@ -4,7 +4,9 @@ import {
   allocateInvoiceAmount,
   calculatePurchaseItemCosts,
 } from "@/lib/invoice-financials";
+import { getInvoiceCreditCapacity } from "@/lib/payment-allocation";
 import { addInventoryStock, reconcileNegativeStockBackorders } from "@/lib/inventory";
+import { applyCustomerCreditToInvoice } from "@/lib/customer-credit";
 
 type InvoiceItemData = {
   id: string;
@@ -55,7 +57,14 @@ export async function issueInvoiceInTransaction(
         items: true,
         payments: {
           where: { status: { in: ["PENDING", "CONFIRMED"] } },
-          select: { id: true, method: true, amount: true, status: true, checkClearedAt: true },
+          select: {
+            id: true,
+            method: true,
+            amount: true,
+            discountAmount: true,
+            status: true,
+            checkClearedAt: true,
+          },
         },
       },
     });
@@ -82,11 +91,18 @@ export async function issueInvoiceInTransaction(
         payment.method === "LEDGER" ||
         (payment.method === "CHECK" && payment.checkClearedAt === null)
           ? sum
-          : sum + payment.amount,
+          : sum + payment.amount + payment.discountAmount,
       0n
     );
     const checkTotal = invoice.payments.reduce(
       (sum, payment) => payment.method === "CHECK" ? sum + payment.amount : sum,
+      0n
+    );
+    const pendingCheckTotal = invoice.payments.reduce(
+      (sum, payment) =>
+        payment.method === "CHECK" && payment.checkClearedAt === null
+          ? sum + payment.amount + payment.discountAmount
+          : sum,
       0n
     );
     if (
@@ -96,6 +112,60 @@ export async function issueInvoiceInTransaction(
       immediatelyPaidTotal + checkTotal < invoice.total
     ) {
       throw new Error("CUSTOMER_ACCOUNT_REQUIRED_FOR_DEBT");
+    }
+
+    let customerCreditAppliedAmount = 0n;
+    if (invoice.type === "SALE" && invoice.contactId) {
+      const ledgerPayments = invoice.payments.filter(
+        (payment) => payment.method === "LEDGER",
+      );
+      const creditLimit = invoice.paymentPlanRecorded
+        ? ledgerPayments.reduce((sum, payment) => sum + payment.amount, 0n)
+        : getInvoiceCreditCapacity(
+            invoice.total,
+            immediatelyPaidTotal,
+            pendingCheckTotal,
+          );
+      customerCreditAppliedAmount = await applyCustomerCreditToInvoice(tx, {
+        businessId,
+        contactId: invoice.contactId,
+        invoiceId: invoice.id,
+        maximumAmount: creditLimit,
+      });
+
+      if (invoice.paymentPlanRecorded && customerCreditAppliedAmount > 0n) {
+        let remainingCredit = customerCreditAppliedAmount;
+        for (const payment of ledgerPayments) {
+          if (remainingCredit === 0n) break;
+          const reduction = payment.amount < remainingCredit
+            ? payment.amount
+            : remainingCredit;
+          const amount = payment.amount - reduction;
+          const updated = await tx.payment.updateMany({
+            where: {
+              id: payment.id,
+              businessId,
+              invoiceId: invoice.id,
+              status: payment.status,
+              amount: payment.amount,
+            },
+            data: {
+              amount,
+              ...(amount === 0n
+                ? {
+                    status: "CANCELLED",
+                    cancelledAt: new Date(),
+                    cancelReason: "تسویه با اعتبار مشتری انجام شد.",
+                  }
+                : {}),
+            },
+          });
+          if (updated.count !== 1) throw new Error("PAYMENT_PLAN_CONFLICT");
+          remainingCredit -= reduction;
+        }
+        if (remainingCredit > 0n) throw new Error("CUSTOMER_CREDIT_CONFLICT");
+      }
+
     }
 
     const items = invoice.items as InvoiceItemData[];
@@ -610,7 +680,9 @@ export async function issueInvoiceInTransaction(
       invoiceNumber: result?.invoiceNumber,
       status: result?.status,
     });
-    return result;
+    return result
+      ? { ...result, customerCreditAppliedAmount }
+      : null;
   } catch (error) {
     const elapsedMs = Date.now() - txStart;
     const err = error as Error & { code?: string; meta?: Record<string, unknown> };

@@ -5,13 +5,19 @@ import DashboardClient from "@/app/dashboard-client";
 import {
   configureOfflineWorkspace,
   getActiveOfflineWorkspace,
+  isValidOfflineAuthorization,
+  loadOfflineAuthorization,
   verifyOfflineUnlockCredential,
+  getOfflineAccountKey,
   type OfflineWorkspace,
+  type OfflineAuthorizationSnapshot,
 } from "@/lib/offline-storage";
 
 export default function OfflineWorkspaceClient() {
   const [savedWorkspace, setSavedWorkspace] = useState<OfflineWorkspace | null>(null);
   const [workspace, setWorkspace] = useState<OfflineWorkspace | null>(null);
+  const [authorization, setAuthorization] =
+    useState<OfflineAuthorizationSnapshot | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [password, setPassword] = useState("");
@@ -42,6 +48,7 @@ export default function OfflineWorkspaceClient() {
       const account = (event as CustomEvent<{ account?: string }>).detail?.account;
       if (account && account === savedWorkspace?.accountKey) {
         setWorkspace(null);
+        setAuthorization(null);
         setPassword("");
       }
     };
@@ -70,6 +77,16 @@ export default function OfflineWorkspaceClient() {
         businessId: savedWorkspace.businessId,
         businessName: savedWorkspace.businessName,
       });
+      const account = getOfflineAccountKey(
+        savedWorkspace.userId,
+        savedWorkspace.businessId,
+      );
+      const authorization = await loadOfflineAuthorization(account);
+      if (!isValidOfflineAuthorization(authorization, account)) {
+        setError("مجوز آفلاین معتبر نیست؛ برای دسترسی امن، فضای کاری را دوباره آنلاین آماده کنید.");
+        return;
+      }
+      setAuthorization(authorization);
       setWorkspace(savedWorkspace);
       setPassword("");
     } catch (unlockError) {
@@ -88,7 +105,7 @@ export default function OfflineWorkspaceClient() {
     );
   }
 
-  if (!workspace) {
+  if (!workspace || !authorization) {
     return (
       <main className="min-h-screen bg-[#0b0f14] px-4 py-12 text-slate-100">
         <section className="mx-auto max-w-lg rounded-2xl border border-[#222d38] bg-[#111820] p-6">
@@ -136,12 +153,12 @@ export default function OfflineWorkspaceClient() {
   return (
     <DashboardClient
       user={{
-        id: workspace.userId,
-        username: "",
-        fullName: workspace.businessName,
+        id: authorization.userId,
+        username: authorization.username,
+        fullName: authorization.fullName,
         phone: null,
         phone2: null,
-        role: "BUSINESS_OWNER",
+        role: authorization.role,
         mustChangePassword: false,
         business: {
           id: workspace.businessId,

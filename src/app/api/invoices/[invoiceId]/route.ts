@@ -103,6 +103,7 @@ function authorize(user: Awaited<ReturnType<typeof getCurrentUser>>) {
 type InvoiceBalanceAggregates = {
   paidCreditedAmount: bigint;
   creditedDiscountAmount: bigint;
+  creditAppliedAmount: bigint;
   returnsAmount: bigint;
   pendingCheckAmount: bigint;
 };
@@ -147,6 +148,7 @@ function serializeInvoice(invoice: {
     payableTo?: string | null;
     destinationDetails?: string | null;
   }[];
+  creditApplications?: { amount: bigint }[];
   contactNameSnapshot?: string | null;
   contactPhoneSnapshot?: string | null;
   contactAddressSnapshot?: string | null;
@@ -217,8 +219,22 @@ function serializeInvoice(invoice: {
   const netAmount = aggregates
     ? invoice.total - aggregates.returnsAmount
     : null;
+  const balanceDue = aggregates && netAmount !== null
+    ? netAmount -
+      aggregates.paidCreditedAmount -
+      aggregates.creditedDiscountAmount -
+      aggregates.creditAppliedAmount
+    : null;
   return {
     ...invoice,
+    ...(invoice.creditApplications
+      ? {
+          creditApplications: invoice.creditApplications.map((application) => ({
+            ...application,
+            amount: application.amount.toString(),
+          })),
+        }
+      : {}),
     subtotal: invoice.subtotal.toString(),
     extraCosts: invoice.extraCosts.toString(),
     discount: invoice.discount.toString(),
@@ -227,11 +243,10 @@ function serializeInvoice(invoice: {
       ? {
           paidCreditedAmount: aggregates.paidCreditedAmount.toString(),
           creditedDiscountAmount: aggregates.creditedDiscountAmount.toString(),
+          creditAppliedAmount: aggregates.creditAppliedAmount.toString(),
           returnsAmount: aggregates.returnsAmount.toString(),
           netAmount: netAmount.toString(),
-          balanceDue: (
-            netAmount - aggregates.paidCreditedAmount - aggregates.creditedDiscountAmount
-          ).toString(),
+          balanceDue: (balanceDue! > 0n ? balanceDue! : 0n).toString(),
           pendingCheckAmount: aggregates.pendingCheckAmount.toString(),
         }
       : {}),
@@ -335,6 +350,10 @@ export async function GET(
             { paymentGroupOrder: "asc" },
             { id: "asc" },
           ],
+        },
+        creditApplications: {
+          where: { status: "ACTIVE" },
+          select: { amount: true },
         },
         purchaseReturns: {
           orderBy: { createdAt: "desc" },
@@ -483,6 +502,10 @@ export async function GET(
             : sum,
         0n
       ),
+      creditAppliedAmount: invoice.creditApplications.reduce(
+        (sum, application) => sum + application.amount,
+        0n,
+      ),
       returnsAmount:
         invoice.purchaseReturns.reduce(
           (sum, purchaseReturn) => sum + purchaseReturn.total,
@@ -563,6 +586,14 @@ export async function PATCH(
               destinationDetails: true,
             },
           },
+          customerCredits: {
+            where: { status: { not: "REVERSED" } },
+            select: { id: true },
+          },
+          creditApplications: {
+            where: { status: "ACTIVE" },
+            select: { id: true },
+          },
         },
       });
 
@@ -574,6 +605,13 @@ export async function PATCH(
       const editingIssuedPurchase =
         existing.status === "ISSUED" && existing.type === "PURCHASE";
       const editingIssuedInvoice = editingIssuedSale || editingIssuedPurchase;
+      if (
+        editingIssuedInvoice &&
+        (existing.customerCredits.length > 0 ||
+          existing.creditApplications.length > 0)
+      ) {
+        throw new Error("INVOICE_CUSTOMER_CREDIT_PRESENT");
+      }
       if (editingIssuedSale) {
         const salesReturns = await tx.$queryRaw<{ count: bigint }[]>`
           SELECT COUNT(*) AS count
@@ -1521,6 +1559,10 @@ export async function PATCH(
         },
         INVOICE_PAYMENT_STATE_UNSAFE: {
           message: "وضعیت پرداخت‌های فاکتور برای ویرایش تخصیص‌ها امن نیست.",
+          status: 409,
+        },
+        INVOICE_CUSTOMER_CREDIT_PRESENT: {
+          message: "این فاکتور اعتبار مشتری ایجاد کرده یا مصرف کرده است؛ ویرایش مالی مستقیم امن نیست.",
           status: 409,
         },
         INVOICE_CLEARED_CHECKS_PRESENT: {

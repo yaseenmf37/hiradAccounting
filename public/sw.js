@@ -1,4 +1,4 @@
-const STATIC_CACHE = "hirad-static-v3";
+const STATIC_CACHE = "hirad-static-v4";
 const OFFLINE_CACHE = "hirad-offline-v4";
 const OFFLINE_PAGE = "/offline.html";
 const OFFLINE_WORKSPACE = "/offline-workspace";
@@ -49,23 +49,49 @@ async function cacheOfflineShell() {
     throw new Error(`Offline workspace returned ${response.status}`);
   }
 
+  const manifestResponse = await fetch("/_next/static/offline-assets.json", {
+    cache: "no-store",
+  });
+  if (!manifestResponse.ok) {
+    throw new Error(`Offline asset manifest returned ${manifestResponse.status}`);
+  }
+  const manifest = await manifestResponse.json();
+  if (
+    typeof manifest.buildId !== "string" ||
+    !Array.isArray(manifest.assets) ||
+    manifest.assets.some(
+      (asset) =>
+        typeof asset !== "string" ||
+        !asset.startsWith("/") ||
+        asset.startsWith("//")
+    )
+  ) {
+    throw new Error("Offline asset manifest has an invalid format.");
+  }
+
   const offlineCache = await caches.open(OFFLINE_CACHE);
   await offlineCache.put(OFFLINE_WORKSPACE, response.clone());
   const markup = await response.text();
-  const assets = [
+  const shellAssets = [
     ...markup.matchAll(/(?:src|href)="([^"]*\/_next\/static\/[^"]+)"/g),
   ].map((match) => match[1]);
-  const uniqueAssets = [...new Set(assets)];
+  const uniqueAssets = [...new Set([...shellAssets, ...manifest.assets])];
+  let nextAssetIndex = 0;
+  const workerCount = Math.min(6, uniqueAssets.length);
+
   await Promise.all(
-    uniqueAssets.map(async (asset) => {
-      const assetResponse = await fetch(asset, { cache: "no-store" });
-      if (!assetResponse.ok) {
-        throw new Error(`Offline shell asset failed: ${asset}`);
+    Array.from({ length: workerCount }, async () => {
+      while (nextAssetIndex < uniqueAssets.length) {
+        const asset = uniqueAssets[nextAssetIndex++];
+        const assetResponse = await fetch(asset, { cache: "no-store" });
+        if (!assetResponse.ok) {
+          throw new Error(`Offline asset failed: ${asset}`);
+        }
+        const assetCache = asset.startsWith("/_next/static/")
+          ? await caches.open(STATIC_CACHE)
+          : offlineCache;
+        await assetCache.put(asset, assetResponse);
       }
-      const assetCache = asset.startsWith("/_next/static/")
-        ? await caches.open(STATIC_CACHE)
-        : offlineCache;
-      await assetCache.put(asset, assetResponse);
     })
   );
 }
@@ -78,31 +104,40 @@ self.addEventListener("fetch", (event) => {
 
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request, { cache: "no-store" }).catch(async () => {
-        const offlineCache = await caches.open(OFFLINE_CACHE);
-        const offlineWorkspace = await offlineCache.match(OFFLINE_WORKSPACE);
-        if (offlineWorkspace && url.pathname !== OFFLINE_WORKSPACE) {
-          return Response.redirect(
-            new URL(OFFLINE_WORKSPACE, self.location.origin),
-            302
+      fetch(request, { cache: "no-store" })
+        .then(async (response) => {
+          if (response.ok && url.pathname === OFFLINE_WORKSPACE) {
+            const offlineCache = await caches.open(OFFLINE_CACHE);
+            await offlineCache.put(OFFLINE_WORKSPACE, response.clone());
+          }
+          return response;
+        })
+        .catch(async () => {
+          const offlineCache = await caches.open(OFFLINE_CACHE);
+          const offlineWorkspace = await offlineCache.match(OFFLINE_WORKSPACE);
+          if (offlineWorkspace) return offlineWorkspace;
+          const cachedOfflinePage = await offlineCache.match(OFFLINE_PAGE);
+          return (
+            cachedOfflinePage ??
+            new Response("Offline", {
+              status: 503,
+              statusText: "Service Unavailable",
+              headers: { "Content-Type": "text/plain; charset=utf-8" },
+            })
           );
-        }
-        if (offlineWorkspace) return offlineWorkspace;
-        const cachedOfflinePage = await offlineCache.match(OFFLINE_PAGE);
-        return (
-          cachedOfflinePage ??
-          new Response("Offline", {
-            status: 503,
-            statusText: "Service Unavailable",
-            headers: { "Content-Type": "text/plain; charset=utf-8" },
-          })
-        );
-      })
+        })
     );
     return;
   }
 
-  if (url.pathname.startsWith("/_next/static/")) {
+  if (url.pathname === "/_next/static/offline-assets.json") {
+    event.respondWith(fetch(request, { cache: "no-store" }));
+    return;
+  }
+
+  if (
+    url.pathname.startsWith("/_next/static/")
+  ) {
     event.respondWith(
       caches.open(STATIC_CACHE).then(async (cache) => {
         const cachedResponse = await cache.match(request);
@@ -114,6 +149,28 @@ self.addEventListener("fetch", (event) => {
         }
         return response;
       })
+    );
+    return;
+  }
+
+  if (
+    ["font", "image", "manifest", "script", "style"].includes(request.destination)
+  ) {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(STATIC_CACHE);
+        try {
+          const response = await fetch(request);
+          if (response.ok) {
+            await cache.put(request, response.clone());
+          }
+          return response;
+        } catch (error) {
+          const cachedResponse = await cache.match(request);
+          if (cachedResponse) return cachedResponse;
+          throw error;
+        }
+      })()
     );
   }
 });

@@ -58,6 +58,8 @@ model Business {
   backorders        Backorder[]
   purchaseReturns   PurchaseReturn[]
   salesReturns      SalesReturn[]
+  customerCredits    CustomerCredit[]
+  creditApplications CustomerCreditApplication[]
 }
 
 model Category {
@@ -119,7 +121,10 @@ model Contact {
   business Business  @relation(fields: [businessId], references: [id])
   invoices Invoice[]
   payments Payment[]
+  customerCredits    CustomerCredit[]
+  creditApplications CustomerCreditApplication[]
 
+  @@unique([id, businessId])
   @@index([businessId, name])
   @@index([businessId, type, isActive])
 }
@@ -165,6 +170,8 @@ model Invoice {
   contactPhoneSnapshot   String?
   contactAddressSnapshot String?
   paymentPlanRecorded    Boolean             @default(false)
+  customerCredits        CustomerCredit[]    @relation("CustomerCreditSourceInvoice")
+  creditApplications     CustomerCreditApplication[]
 
   @@unique([businessId, invoiceNumber])
   @@unique([businessId, idempotencyKey])
@@ -294,7 +301,9 @@ model Payment {
   invoice        Invoice?        @relation(fields: [invoiceId], references: [id])
   purchaseReturn PurchaseReturn? @relation(fields: [purchaseReturnId], references: [id])
   salesReturn    SalesReturn?    @relation(fields: [salesReturnId, businessId], references: [id, businessId], onDelete: Restrict)
+  customerCredits CustomerCredit[]
 
+  @@unique([id, businessId])
   @@index([businessId, paidAt])
   @@index([businessId, contactId, paidAt])
   @@index([businessId, invoiceId])
@@ -304,6 +313,74 @@ model Payment {
   @@index([invoiceId, allocationBatchId, status])
   @@unique([businessId, paymentGroupId, paymentGroupOrder])
   @@unique([businessId, paymentGroupId, invoiceId])
+}
+
+model CustomerCredit {
+  id                  String              @id @default(cuid())
+  businessId          String
+  contactId           String
+  sourceKey           String
+  sourceInvoiceId     String?
+  sourcePaymentId     String?
+  sourceSalesReturnId String?
+  amount              BigInt
+  availableAmount     BigInt
+  status              CustomerCreditStatus @default(ACTIVE)
+  reversedAt          DateTime?
+  reversalReason      String?
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+
+  business    Business     @relation(fields: [businessId], references: [id])
+  contact     Contact      @relation(fields: [contactId, businessId], references: [id, businessId])
+  sourceInvoice Invoice?   @relation("CustomerCreditSourceInvoice", fields: [sourceInvoiceId, businessId], references: [id, businessId], onDelete: Restrict)
+  sourcePayment Payment?   @relation(fields: [sourcePaymentId, businessId], references: [id, businessId], onDelete: Restrict)
+  sourceSalesReturn SalesReturn? @relation(fields: [sourceSalesReturnId, businessId], references: [id, businessId], onDelete: Restrict)
+  applications CustomerCreditApplication[]
+
+  @@unique([businessId, sourceKey])
+  @@unique([id, businessId])
+  @@index([businessId, contactId, status, createdAt])
+  @@index([businessId, sourcePaymentId])
+  @@index([businessId, sourceInvoiceId])
+  @@index([businessId, sourceSalesReturnId])
+}
+
+model CustomerCreditApplication {
+  id              String                         @id @default(cuid())
+  businessId      String
+  contactId       String
+  creditId        String
+  invoiceId       String
+  amount          BigInt
+  status          CustomerCreditApplicationStatus @default(ACTIVE)
+  reversedAt      DateTime?
+  reversalReason  String?
+  createdAt       DateTime                       @default(now())
+  updatedAt       DateTime                       @updatedAt
+
+  business Business      @relation(fields: [businessId], references: [id])
+  contact  Contact       @relation(fields: [contactId, businessId], references: [id, businessId], onDelete: Restrict)
+  credit   CustomerCredit @relation(fields: [creditId, businessId], references: [id, businessId], onDelete: Restrict)
+  invoice  Invoice       @relation(fields: [invoiceId, businessId], references: [id, businessId], onDelete: Restrict)
+
+  @@unique([businessId, creditId, invoiceId])
+  @@unique([id, businessId])
+  @@index([businessId, invoiceId, status])
+  @@index([businessId, contactId, status, createdAt])
+}
+
+enum CustomerCreditStatus {
+  PENDING
+  ACTIVE
+  PARTIAL
+  USED
+  REVERSED
+}
+
+enum CustomerCreditApplicationStatus {
+  ACTIVE
+  REVERSED
 }
 
 enum PaymentMethod {
@@ -481,6 +558,7 @@ model SalesReturn {
   invoice                Invoice             @relation(fields: [invoiceId, businessId], references: [id, businessId], onDelete: Restrict)
   items                  SalesReturnItem[]
   payments               Payment[]
+  customerCredits        CustomerCredit[]
   movements              InventoryMovement[]
 
   @@unique([businessId, returnNumber])

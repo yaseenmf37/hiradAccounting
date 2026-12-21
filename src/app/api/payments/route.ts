@@ -14,9 +14,9 @@ import { prisma } from "@/lib/prisma";
 import {
   allocatePaymentAcrossInvoices,
   calculateInvoiceBalance,
-  getCreditedPaymentAmount,
   groupPaymentRowsMatchOrder,
 } from "@/lib/payment-allocation";
+import { createCustomerCredit } from "@/lib/customer-credit";
 import {
   getCursorPage,
   parseCursorPageParams,
@@ -360,7 +360,10 @@ export async function POST(request: NextRequest) {
     if (
       (idempotencyKey && (idempotencyKey.length < 16 || idempotencyKey.length > 128)) ||
       (idempotencyKey && !isGroupPayment && data.id !== idempotencyKey) ||
-      (data.id && !idempotencyKey)
+      (data.id && !idempotencyKey) ||
+      (data.type === PaymentType.RECEIPT &&
+        (data.invoiceId || isGroupPayment) &&
+        !idempotencyKey)
     ) {
       return NextResponse.json(
         { error: "کلید تکرارناپذیری عملیات پرداخت معتبر نیست." },
@@ -614,6 +617,10 @@ export async function POST(request: NextRequest) {
                 checkClearedAt: true,
               },
             },
+            creditApplications: {
+              where: { status: "ACTIVE" },
+              select: { amount: true },
+            },
           },
         });
         if (groupInvoices.length !== invoiceIds.length) {
@@ -665,6 +672,7 @@ export async function POST(request: NextRequest) {
             invoice.total,
             returnedAmount,
             invoice.payments,
+            invoice.creditApplications.reduce((sum, application) => sum + application.amount, 0n),
           );
           return balance > 0n ? balance : 0n;
         });
@@ -676,15 +684,24 @@ export async function POST(request: NextRequest) {
           amount,
           discountRial,
         );
-        if (allocation.unallocatedCash > 0n || allocation.unallocatedDiscount > 0n) {
+        if (
+          allocation.unallocatedDiscount > 0n ||
+          (allocation.unallocatedCash > 0n &&
+            (data.type !== PaymentType.RECEIPT ||
+              !resolvedContactId ||
+              orderedInvoices.some((invoice) => invoice.type !== "SALE")))
+        ) {
           throw new Error("GROUP_OVERPAYMENT");
         }
 
         const createdRows = [];
+        const creditSourceIndex = orderedInvoices.length - 1;
         for (let index = 0; index < allocation.allocations.length; index += 1) {
           const allocationRow = allocation.allocations[index];
           const invoice = orderedInvoices[index];
-          const cashShare = allocationRow.cashAmount;
+          const cashShare =
+            allocationRow.cashAmount +
+            (index === creditSourceIndex ? allocation.unallocatedCash : 0n);
           const discountShare = allocationRow.discountAmount;
           if (cashShare + discountShare <= 0n) continue;
           createdRows.push(
@@ -736,6 +753,18 @@ export async function POST(request: NextRequest) {
         if (createdRows.length === 0) {
           throw new Error("GROUP_OVERPAYMENT");
         }
+        if (allocation.unallocatedCash > 0n) {
+          await createCustomerCredit(tx, {
+            businessId,
+            contactId: resolvedContactId!,
+            sourceKey: `${rowIds[creditSourceIndex]}:overpayment`,
+            sourceInvoiceId: orderedInvoices[creditSourceIndex].id,
+            sourcePaymentId: rowIds[creditSourceIndex],
+            amount: allocation.unallocatedCash,
+            available:
+              data.method !== PaymentMethod.CHECK || Boolean(data.checkClearedAt),
+          });
+        }
         return { __group: true as const, payments: createdRows };
       }
 
@@ -760,6 +789,7 @@ export async function POST(request: NextRequest) {
       }
 
       let contactId = data.contactId || null;
+      let customerCreditAmount = 0n;
 
       if (data.invoiceId) {
         const invoice = await tx.invoice.findFirst({
@@ -771,6 +801,10 @@ export async function POST(request: NextRequest) {
             payments: {
               where: { status: PaymentStatus.CONFIRMED },
                 select: { amount: true, discountAmount: true, method: true, checkClearedAt: true },
+            },
+            creditApplications: {
+              where: { status: "ACTIVE" },
+              select: { amount: true },
             },
           },
         });
@@ -800,11 +834,6 @@ export async function POST(request: NextRequest) {
           contactId = invoice.contactId;
         }
 
-        const alreadyCredited = invoice.payments.reduce(
-          (sum, item) => sum + getCreditedPaymentAmount(item),
-          0n,
-        );
-
         if (
           discountRial > 0n &&
           !(invoice.type === "SALE" && data.type === PaymentType.RECEIPT)
@@ -816,7 +845,29 @@ export async function POST(request: NextRequest) {
           ...invoice.salesReturns,
           ...invoice.purchaseReturns,
         ].reduce((sum, item) => sum + item.total, 0n);
-        if (alreadyCredited + amount + discountRial + returnedAmount > invoice.total) {
+        const creditApplied = invoice.creditApplications.reduce(
+          (sum, application) => sum + application.amount,
+          0n,
+        );
+        const balanceBeforePayment = calculateInvoiceBalance(
+          invoice.total,
+          returnedAmount,
+          invoice.payments,
+          creditApplied,
+        );
+        const availableForPayment = balanceBeforePayment > 0n ? balanceBeforePayment : 0n;
+        if (discountRial > availableForPayment) {
+          throw new Error("OVERPAYMENT");
+        }
+        customerCreditAmount = amount > availableForPayment - discountRial
+          ? amount - (availableForPayment - discountRial)
+          : 0n;
+        if (
+          customerCreditAmount > 0n &&
+          (invoice.type !== "SALE" ||
+            data.type !== PaymentType.RECEIPT ||
+            !contactId)
+        ) {
           throw new Error("OVERPAYMENT");
         }
       }
@@ -836,7 +887,7 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      return tx.payment.create({
+      const created = await tx.payment.create({
         data: {
           ...(data.id ? { id: data.id } : {}),
           businessId,
@@ -869,6 +920,19 @@ export async function POST(request: NextRequest) {
         },
         include: paymentInclude,
       });
+      if (data.invoiceId && contactId && customerCreditAmount > 0n) {
+        await createCustomerCredit(tx, {
+          businessId,
+          contactId,
+          sourceKey: `${created.id}:overpayment`,
+          sourceInvoiceId: data.invoiceId,
+          sourcePaymentId: created.id,
+          amount: customerCreditAmount,
+          available:
+            data.method !== PaymentMethod.CHECK || Boolean(data.checkClearedAt),
+        });
+      }
+      return created;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
     if ("__group" in payment) {

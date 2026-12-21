@@ -25,7 +25,9 @@ browserWindow.location = {
   href: "http://localhost/",
   origin: "http://localhost",
 };
+let networkAvailable = true;
 browserWindow.fetch = async (input) => {
+  if (!networkAvailable) throw new TypeError("Failed to fetch");
   const url = new URL(String(input), browserWindow.location.href);
   if (url.pathname === "/api/categories") {
     return Response.json({ categories: [{ id: "previous", name: "قبلی" }] });
@@ -77,6 +79,27 @@ test("category cache failure exposes its IndexedDB cause and preserves the old c
     businessId: "category-test-business",
     businessName: "آزمایشی",
   });
+  await storage.saveOfflineAuthorization(account, {
+    version: 1,
+    capturedAt: new Date().toISOString(),
+    userId: "category-test-user",
+    username: "category-test-user",
+    fullName: "Category test owner",
+    role: "BUSINESS_OWNER",
+    isActive: true,
+    businessId: "category-test-business",
+    businessName: "آزمایشی",
+    businessActive: true,
+    permissions: {
+      viewAccounting: true,
+      createOfflineRecords: true,
+      editFinancialRecords: false,
+      cancelFinancialRecords: false,
+      adjustInventory: false,
+      processReturns: false,
+      clearChecks: false,
+    },
+  });
 
   const firstResponse = await browserWindow.fetch("/api/categories");
   assert.equal(firstResponse.ok, true);
@@ -84,7 +107,11 @@ test("category cache failure exposes its IndexedDB cause and preserves the old c
     entityType: "invoice",
     entityId: "pending-invoice",
     idempotencyKey: "pending-invoice-operation",
-    payload: { invoiceNumber: "temporary-test-number" },
+    payload: {
+      path: "/api/invoices",
+      method: "POST",
+      body: { invoiceNumber: "temporary-test-number" },
+    },
   });
 
   const oldCategories = await storage.getCachedEndpointCollection(
@@ -122,10 +149,31 @@ test("category cache failure exposes its IndexedDB cause and preserves the old c
     })),
     [{
       idempotencyKey: "pending-invoice-operation",
-      payload: { invoiceNumber: "temporary-test-number" },
+      payload: {
+        path: "/api/invoices",
+        method: "POST",
+        body: { invoiceNumber: "temporary-test-number" },
+      },
       status: "pending",
     }],
     "a cache failure must preserve pending financial operations",
   );
   database.close();
+});
+
+test("an uncached offline request rejects as a network failure so screens can use endpoint snapshots", async () => {
+  networkAvailable = false;
+
+  await assert.rejects(
+    browserWindow.fetch("/api/categories?limit=25"),
+    (error) => {
+      assert.ok(error instanceof TypeError);
+      assert.match(error.message, /درخواست در حافظه آفلاین موجود نیست/);
+      return true;
+    },
+  );
+  assert.deepEqual(
+    await storage.getCachedEndpointCollection(account, "/api/categories", "categories"),
+    [{ id: "previous", name: "قبلی" }],
+  );
 });

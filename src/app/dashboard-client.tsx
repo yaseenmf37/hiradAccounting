@@ -37,6 +37,7 @@ import {
   getOfflineAccountKey,
   isOfflineWorkspaceUnlocked,
   lockOfflineWorkspace,
+  saveOfflineAuthorization,
 } from "@/lib/offline-storage";
 import { syncOfflineOutbox } from "@/lib/offline-outbox-sync";
 
@@ -360,6 +361,31 @@ export default function DashboardClient({
       userId: user.id,
       businessId: business.id,
       businessName: business.name,
+    });
+
+    const account = getOfflineAccountKey(user.id, business.id);
+    void saveOfflineAuthorization(account, {
+        version: 1,
+        capturedAt: new Date().toISOString(),
+        userId: user.id,
+        username: user.username,
+        fullName: user.fullName,
+        role: user.role,
+        isActive: true,
+        businessId: business.id,
+        businessName: business.name,
+        businessActive: true,
+        permissions: {
+          viewAccounting: true,
+          createOfflineRecords: user.role === "BUSINESS_OWNER",
+          editFinancialRecords: false,
+          cancelFinancialRecords: false,
+          adjustInventory: false,
+          processReturns: false,
+          clearChecks: false,
+        },
+    }).catch((error: unknown) => {
+      console.error("Offline authorization snapshot could not be saved:", error);
     });
 
     const controller = new AbortController();
@@ -934,6 +960,8 @@ export default function DashboardClient({
             <section hidden={currentView !== "returns"}>
               <ReturnsClient
                 currencyUnit={currencyUnit}
+                userId={user.id}
+                businessId={user.business?.id ?? ""}
                 onOpenInvoice={(request) => {
                   setPendingInvoiceOpen({
                     ...request,

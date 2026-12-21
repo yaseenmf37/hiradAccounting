@@ -102,6 +102,7 @@ type InvoiceBalanceAggregates = {
   creditedDiscountAmount: bigint;
   returnsAmount: bigint;
   pendingCheckAmount: bigint;
+  creditAppliedAmount: bigint;
 };
 
 const emptyBalanceAggregates: InvoiceBalanceAggregates = {
@@ -109,6 +110,7 @@ const emptyBalanceAggregates: InvoiceBalanceAggregates = {
   creditedDiscountAmount: 0n,
   returnsAmount: 0n,
   pendingCheckAmount: 0n,
+  creditAppliedAmount: 0n,
 };
 
 function toAggregateBigInt(value: unknown): bigint {
@@ -121,8 +123,11 @@ async function fetchInvoiceBalanceAggregates(
 ): Promise<Map<string, InvoiceBalanceAggregates>> {
   const aggregates = new Map<string, InvoiceBalanceAggregates>();
   if (invoiceIds.length === 0) return aggregates;
+  for (const invoiceId of invoiceIds) {
+    aggregates.set(invoiceId, { ...emptyBalanceAggregates });
+  }
 
-  const [paymentRows, returnRows] = await Promise.all([
+  const [paymentRows, returnRows, creditRows] = await Promise.all([
     prisma.$queryRaw<{
       invoiceId: string;
       paidCreditedAmount: unknown;
@@ -166,6 +171,14 @@ async function fetchInvoiceBalanceAggregates(
       ) return_rows
       GROUP BY "invoiceId"
     `,
+    prisma.$queryRaw<{ invoiceId: string; creditAppliedAmount: unknown }[]>`
+      SELECT "invoiceId", SUM("amount") AS "creditAppliedAmount"
+      FROM "CustomerCreditApplication"
+      WHERE "businessId" = ${businessId}
+        AND "status" = 'ACTIVE'
+        AND "invoiceId" IN (${Prisma.join(invoiceIds)})
+      GROUP BY "invoiceId"
+    `,
   ]);
 
   for (const row of paymentRows) {
@@ -174,11 +187,17 @@ async function fetchInvoiceBalanceAggregates(
       creditedDiscountAmount: toAggregateBigInt(row.creditedDiscountAmount),
       returnsAmount: 0n,
       pendingCheckAmount: toAggregateBigInt(row.pendingCheckAmount),
+      creditAppliedAmount: 0n,
     });
   }
   for (const row of returnRows) {
     const current = aggregates.get(row.invoiceId) ?? { ...emptyBalanceAggregates };
     current.returnsAmount = toAggregateBigInt(row.returnsAmount);
+    aggregates.set(row.invoiceId, current);
+  }
+  for (const row of creditRows) {
+    const current = aggregates.get(row.invoiceId) ?? { ...emptyBalanceAggregates };
+    current.creditAppliedAmount = toAggregateBigInt(row.creditAppliedAmount);
     aggregates.set(row.invoiceId, current);
   }
 
@@ -217,6 +236,12 @@ function serializeInvoice(invoice: {
   const netAmount = aggregates
     ? invoice.total - aggregates.returnsAmount
     : null;
+  const balanceDue = aggregates && netAmount !== null
+    ? netAmount -
+      aggregates.paidCreditedAmount -
+      aggregates.creditedDiscountAmount -
+      aggregates.creditAppliedAmount
+    : null;
   return {
     ...invoice,
     subtotal: invoice.subtotal.toString(),
@@ -228,11 +253,10 @@ function serializeInvoice(invoice: {
       ? {
           paidCreditedAmount: aggregates.paidCreditedAmount.toString(),
           creditedDiscountAmount: aggregates.creditedDiscountAmount.toString(),
+          creditAppliedAmount: aggregates.creditAppliedAmount.toString(),
           returnsAmount: aggregates.returnsAmount.toString(),
           netAmount: netAmount.toString(),
-          balanceDue: (
-            netAmount - aggregates.paidCreditedAmount - aggregates.creditedDiscountAmount
-          ).toString(),
+          balanceDue: (balanceDue! > 0n ? balanceDue! : 0n).toString(),
           pendingCheckAmount: aggregates.pendingCheckAmount.toString(),
         }
       : {}),
@@ -423,14 +447,23 @@ export async function GET(request: NextRequest) {
           ) return_rows
           GROUP BY "invoiceId"
         ),
+        credit_applications AS (
+          SELECT "invoiceId", SUM("amount") AS amount
+          FROM "CustomerCreditApplication"
+          WHERE "businessId" = ${auth.businessId}
+            AND "status" = 'ACTIVE'
+          GROUP BY "invoiceId"
+        ),
         invoice_balances AS (
           SELECT
             i."id",
             i."invoiceDate",
-            i."total" - COALESCE(paid.amount, 0) - COALESCE(returns.amount, 0) AS amount
+            i."total" - COALESCE(paid.amount, 0) - COALESCE(returns.amount, 0)
+              - COALESCE(credit_applications.amount, 0) AS amount
           FROM "Invoice" i
           LEFT JOIN paid ON paid."invoiceId" = i."id"
           LEFT JOIN returns ON returns."invoiceId" = i."id"
+          LEFT JOIN credit_applications ON credit_applications."invoiceId" = i."id"
           LEFT JOIN "Contact" c ON c."id" = i."contactId" AND c."businessId" = i."businessId"
           WHERE ${invoiceFilter}
         )

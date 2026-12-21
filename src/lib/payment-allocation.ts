@@ -89,9 +89,46 @@ export function calculateInvoiceBalance(
     checkClearedAt: Date | null;
     status?: string;
   }>,
+  creditAppliedAmount = 0n,
 ) {
+  if (creditAppliedAmount < 0n) {
+    throw new Error("INVALID_CUSTOMER_CREDIT_ALLOCATION");
+  }
   return total - returnsAmount - payments.reduce(
     (sum, payment) => sum + getCreditedPaymentAmount(payment),
     0n,
+  ) - creditAppliedAmount;
+}
+
+export function getInvoiceCreditCapacity(
+  total: bigint,
+  settledAmount: bigint,
+  pendingCheckAmount: bigint,
+) {
+  if (total < 0n || settledAmount < 0n || pendingCheckAmount < 0n) {
+    throw new Error("INVALID_CUSTOMER_CREDIT_ALLOCATION");
+  }
+  const capacity = total - settledAmount - pendingCheckAmount;
+  return capacity > 0n ? capacity : 0n;
+}
+
+export function isCheckClearanceWithinInvoiceTotal(input: {
+  total: bigint;
+  returnsAmount: bigint;
+  settledPaymentAmount: bigint;
+  checkAmount: bigint;
+  appliedCreditAmount: bigint;
+  pendingCreditAmount: bigint;
+}) {
+  if (Object.values(input).some((amount) => amount < 0n)) {
+    throw new Error("INVALID_CUSTOMER_CREDIT_ALLOCATION");
+  }
+  return (
+    input.settledPaymentAmount +
+      input.checkAmount -
+      input.pendingCreditAmount +
+      input.appliedCreditAmount +
+      input.returnsAmount <=
+    input.total
   );
 }

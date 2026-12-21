@@ -2,8 +2,11 @@
 
 import {
   claimOfflineOutboxOperation,
+  getOfflineAuthorization,
   getOfflineOutboxOperations,
   isOfflineWorkspaceUnlocked,
+  isValidOfflineAuthorization,
+  setOfflineLastSuccessfulSync,
   updateOfflineOutboxOperation,
 } from "@/lib/offline-storage";
 
@@ -14,6 +17,8 @@ type SyncResponse = {
   contact?: SyncEntity;
   expense?: SyncEntity;
   payment?: SyncEntity;
+  payments?: SyncEntity[];
+  paymentGroupId?: unknown;
   [key: string]: unknown;
 };
 
@@ -40,6 +45,13 @@ export async function syncOfflineOutbox(account: string) {
 
 async function performSync(account: string) {
   if (!isOfflineWorkspaceUnlocked(account)) return;
+  const authorization = getOfflineAuthorization(account);
+  if (
+    !isValidOfflineAuthorization(authorization, account) ||
+    !authorization?.permissions.createOfflineRecords
+  ) {
+    return;
+  }
   let syncedAny = false;
   const operations = await getOfflineOutboxOperations(account);
   const completedThisPass = new Set(
@@ -57,6 +69,13 @@ async function performSync(account: string) {
   );
   for (const operation of operations) {
     if (!navigator.onLine || !isOfflineWorkspaceUnlocked(account)) return;
+    if (!["invoice", "contact", "payment", "expense"].includes(operation.entityType)) {
+      await updateOfflineOutboxOperation(operation.operationId, account, {
+        status: "failed",
+        lastError: "این نوع عملیات در حالت آفلاین مجاز نیست.",
+      });
+      continue;
+    }
     if (
       operation.dependsOnOperationIds?.some(
         (dependencyId) => !completedThisPass.has(dependencyId)
@@ -104,6 +123,19 @@ async function performSync(account: string) {
       });
       continue;
     }
+    const allowedPaths: Record<string, string> = {
+      invoice: "/api/invoices",
+      contact: "/api/contacts",
+      payment: "/api/payments",
+      expense: "/api/expenses",
+    };
+    if (request.path !== allowedPaths[operation.entityType]) {
+      await updateOfflineOutboxOperation(operation.operationId, account, {
+        status: "failed",
+        lastError: "این مسیر عملیات در صف آفلاین مجاز نیست.",
+      });
+      continue;
+    }
 
     try {
       const body =
@@ -115,19 +147,33 @@ async function performSync(account: string) {
         for (const dependencyId of operation.dependsOnOperationIds ?? []) {
           const dependency = operationsById.get(dependencyId);
           const serverId = serverIdsByOperation.get(dependencyId);
-          if (
-            dependency?.entityType === "invoice" &&
-            bodyRecord.invoiceId === dependency.entityId &&
-            !serverId
+          if (!dependency) continue;
+          if (dependency.entityType === "invoice") {
+            const invoiceIds = Array.isArray(bodyRecord.invoiceIds)
+              ? bodyRecord.invoiceIds
+              : null;
+            const referencesInvoice =
+              bodyRecord.invoiceId === dependency.entityId ||
+              Boolean(invoiceIds?.includes(dependency.entityId));
+            if (referencesInvoice && !serverId) {
+              throw new Error("شناسه رسمی فاکتور وابسته هنوز از سرور دریافت نشده است.");
+            }
+            if (serverId && bodyRecord.invoiceId === dependency.entityId) {
+              bodyRecord.invoiceId = serverId;
+            }
+            if (serverId && invoiceIds) {
+              bodyRecord.invoiceIds = invoiceIds.map((invoiceId) =>
+                invoiceId === dependency.entityId ? serverId : invoiceId
+              );
+            }
+          } else if (
+            dependency.entityType === "contact" &&
+            bodyRecord.contactId === dependency.entityId
           ) {
-            throw new Error("شناسه رسمی فاکتور وابسته هنوز از سرور دریافت نشده است.");
-          }
-          if (
-            dependency?.entityType === "invoice" &&
-            serverId &&
-            bodyRecord.invoiceId === dependency.entityId
-          ) {
-            bodyRecord.invoiceId = serverId;
+            if (!serverId) {
+              throw new Error("شناسه رسمی طرف‌حساب وابسته هنوز از سرور دریافت نشده است.");
+            }
+            bodyRecord.contactId = serverId;
           }
         }
       }
@@ -163,9 +209,23 @@ async function performSync(account: string) {
         expense: "expense",
         payment: "payment",
       }[operation.entityType];
-      const syncedEntity = entityResponseKey
-        ? data?.[entityResponseKey] as SyncEntity | undefined
-        : undefined;
+      const groupedPayment =
+        operation.entityType === "payment" &&
+        Array.isArray(data?.payments) &&
+        data.payments.length > 0
+          ? {
+              id:
+                typeof data.paymentGroupId === "string"
+                  ? data.paymentGroupId
+                  : data.payments.find(
+                      (payment) => typeof payment?.id === "string",
+                    )?.id,
+            }
+          : undefined;
+      const syncedEntity: SyncEntity | undefined = groupedPayment ??
+        (entityResponseKey
+          ? data?.[entityResponseKey] as SyncEntity | undefined
+          : undefined);
       if (
         entityResponseKey &&
         (!syncedEntity ||
@@ -196,7 +256,9 @@ async function performSync(account: string) {
       await scheduleRetry(operation, account, message);
     }
   }
-  if (syncedAny) window.dispatchEvent(new Event("hirad-offline-sync-succeeded"));
+  if (syncedAny) {
+    await setOfflineLastSuccessfulSync(account);
+  }
 }
 
 async function scheduleRetry(

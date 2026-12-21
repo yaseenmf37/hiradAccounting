@@ -97,6 +97,7 @@ type LedgerInvoiceDetail = {
   extraCosts: string;
   discount: string;
   discountPercent?: string | null;
+  creditAppliedAmount?: string;
   total: string;
   description: string | null;
   paidAmount: string;
@@ -123,14 +124,19 @@ type LedgerInvoiceDetail = {
 };
 
 type LedgerData = {
+  customerCredit?: {
+    availableAmount: string;
+  };
   summary: {
     openingBalance: string;
     totalDebit: string;
     totalCredit: string;
     balance: string;
+    transactionCount: number;
   };
   entries: {
     id: string;
+    kind?: string;
     date: string;
     title: string;
     reference: string | null;
@@ -144,6 +150,15 @@ type LedgerData = {
   }[];
   total: number;
   nextCursor: string | null;
+};
+
+type LedgerPrintData = {
+  contact: Contact;
+  startDate: string | null;
+  endDate: string | null;
+  summary: LedgerData["summary"];
+  customerCredit?: LedgerData["customerCredit"];
+  entries: LedgerData["entries"];
 };
 
 const paymentMethodLabels: Record<string, string> = {
@@ -295,6 +310,9 @@ const [contacts, setContacts] = useState<Contact[]>([]);
   const [ledgerError, setLedgerError] = useState("");
   const [ledgerStartDate, setLedgerStartDate] = useState<DateObject | null>(null);
   const [ledgerEndDate, setLedgerEndDate] = useState<DateObject | null>(null);
+  const [ledgerPrintData, setLedgerPrintData] = useState<LedgerPrintData | null>(null);
+  const [ledgerPrintLoading, setLedgerPrintLoading] = useState(false);
+  const [ledgerPrintError, setLedgerPrintError] = useState("");
   const [totalCount, setTotalCount] = useState(0);
   const [listStats, setListStats] = useState({
     active: 0,
@@ -304,6 +322,27 @@ const [contacts, setContacts] = useState<Contact[]>([]);
   const debouncedSearch = useDebouncedValue(search);
   const paging = useCursorPage();
   const ledgerPaging = useCursorPage();
+
+  useEffect(() => {
+    if (!ledgerPrintData) return;
+
+    const cleanup = () => {
+      document.body.classList.remove("printing-ledger");
+      setLedgerPrintData(null);
+    };
+    const print = () => {
+      document.body.classList.add("printing-ledger");
+      window.addEventListener("afterprint", cleanup, { once: true });
+      window.print();
+    };
+
+    const frame = window.requestAnimationFrame(print);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("afterprint", cleanup);
+      document.body.classList.remove("printing-ledger");
+    };
+  }, [ledgerPrintData]);
 
   useEffect(() => {
     if (
@@ -726,6 +765,68 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
     setInvoiceLoading(false);
   }
 }
+
+  async function printLedger() {
+    if (!ledgerContact || ledgerPrintLoading) return;
+
+    setLedgerPrintLoading(true);
+    setLedgerPrintError("");
+    try {
+      const startDate = ledgerStartDate
+        ? toEnglishDigits(ledgerStartDate.convert(gregorian).format("YYYY-MM-DD"))
+        : null;
+      const endDate = ledgerEndDate
+        ? toEnglishDigits(ledgerEndDate.convert(gregorian).format("YYYY-MM-DD"))
+        : null;
+      const entries: LedgerData["entries"] = [];
+      let cursor: string | null = null;
+      let summary: LedgerData["summary"] | null = null;
+      let customerCredit: LedgerData["customerCredit"];
+
+      do {
+        const params = new URLSearchParams({ limit: "50" });
+        if (startDate) params.set("startDate", startDate);
+        if (endDate) params.set("endDate", endDate);
+        if (cursor) params.set("cursor", cursor);
+
+        const response = await fetch(
+          `/api/contacts/${encodeURIComponent(ledgerContact.id)}/ledger?${params}`,
+          { cache: "no-store" },
+        );
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || data.message || "دریافت دفتر حساب ناموفق بود.");
+        }
+        if (
+          !Array.isArray(data.entries) ||
+          !data.summary ||
+          typeof data.nextCursor !== "string" && data.nextCursor !== null
+        ) {
+          throw new Error("پاسخ دفتر حساب برای چاپ معتبر نیست.");
+        }
+        summary ??= data.summary as LedgerData["summary"];
+        customerCredit ??= data.customerCredit as LedgerData["customerCredit"];
+        entries.push(...(data.entries as LedgerData["entries"]));
+        cursor = data.nextCursor;
+      } while (cursor);
+
+      if (!summary) throw new Error("خلاصه دفتر حساب برای چاپ دریافت نشد.");
+      setLedgerPrintData({
+        contact: ledgerContact,
+        startDate,
+        endDate,
+        summary,
+        customerCredit,
+        entries,
+      });
+    } catch (error) {
+      setLedgerPrintError(
+        error instanceof Error ? error.message : "آماده‌سازی چاپ دفتر حساب ناموفق بود.",
+      );
+    } finally {
+      setLedgerPrintLoading(false);
+    }
+  }
 
   async function loadMoreLedgerInvoices() {
     if (!ledgerContact || !invoiceNextCursor || invoiceLoading) return;
@@ -1321,11 +1422,17 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="rounded-xl border border-[#293642] bg-[#111b24] p-4">
               <p className="text-xs text-slate-400">بدهکار</p>
               <p className="mt-2 font-bold text-red-400">
                 {formatLedgerAmount(ledgerData.summary.totalDebit)}
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#293642] bg-[#111b24] p-4">
+              <p className="text-xs text-slate-400">اعتبار قابل استفاده مشتری</p>
+              <p className="mt-2 font-bold text-cyan-300">
+                {formatLedgerAmount(ledgerData.customerCredit?.availableAmount ?? "0")}
               </p>
             </div>
 
@@ -1341,7 +1448,27 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
           </div>
 
           <div className="rounded-xl border border-[#293642] bg-[#111b24] p-4">
-            <p className="text-xs text-slate-400">مانده</p>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-slate-400">مانده</p>
+              <button
+                type="button"
+                onClick={() => void printLedger()}
+                disabled={ledgerPrintLoading}
+                className="inline-flex items-center gap-2 rounded-lg border border-[#344452] px-3 py-2 text-sm text-slate-200 transition hover:bg-[#1c2a36] disabled:opacity-50"
+              >
+                {ledgerPrintLoading ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : (
+                  <Printer className="size-4" />
+                )}
+                {ledgerPrintLoading ? "آماده‌سازی چاپ..." : "چاپ دفتر حساب"}
+              </button>
+            </div>
+            {ledgerPrintError && (
+              <p role="alert" className="mt-2 text-sm text-red-400">
+                {ledgerPrintError}
+              </p>
+            )}
             <p className="mt-2 text-xl font-bold text-white">
               {formatLedgerAmount(ledgerData.summary.balance)}
             </p>
@@ -1469,7 +1596,11 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
                 )}
                 {entry.direction === "INFO" && (
                   <p className="text-xs text-slate-400">
-                    {entry.paymentMethod === "CHECK" && !entry.paymentDetails?.checkClearedAt
+                    {entry.kind === "CUSTOMER_CREDIT"
+                      ? `اعتبار ثبت‌شده: ${formatLedgerAmount(entry.amount)} (اثر مانده در تراکنش مبدأ محاسبه شده است)`
+                      : entry.kind === "CUSTOMER_CREDIT_APPLICATION"
+                        ? `اعتبار مصرف‌شده: ${formatLedgerAmount(entry.amount)} (بدون دوباره‌شماری در مانده دفتر)`
+                        : entry.paymentMethod === "CHECK" && !entry.paymentDetails?.checkClearedAt
                       ? `چک در انتظار پاس‌شدن است؛ ${formatLedgerAmount(entry.amount)} هنوز از بدهی کسر نشده است.`
                       : `مبلغ حساب دفتری: ${formatLedgerAmount(entry.amount)} (بدون اثر نقدی بر مانده)`}
                   </p>
@@ -1592,6 +1723,9 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
         <div className="flex justify-between text-slate-300"><span>هزینه جانبی</span><span>{formatLedgerAmount(ledgerInvoiceDetail.extraCosts)}</span></div>
         <div className="flex justify-between border-t border-[#293642] pt-2 font-bold text-white"><span>مبلغ نهایی</span><span>{formatLedgerAmount(ledgerInvoiceDetail.total)}</span></div>
         <div className="flex justify-between text-green-400"><span>پرداخت واقعی ثبت‌شده</span><span>{formatLedgerAmount(ledgerInvoiceDetail.paidAmount)}</span></div>
+        {ledgerInvoiceDetail.creditAppliedAmount && BigInt(ledgerInvoiceDetail.creditAppliedAmount) > 0n && (
+          <div className="flex justify-between text-cyan-300"><span>اعتبار مشتری مصرف‌شده</span><span>{formatLedgerAmount(ledgerInvoiceDetail.creditAppliedAmount)}</span></div>
+        )}
         <div className="flex justify-between font-semibold text-amber-400"><span>{ledgerInvoiceDetail.type === "SALE" ? "مانده بدهی مشتری پس از مرجوعی‌ها" : "مانده بدهی به تأمین‌کننده پس از مرجوعی‌ها"}</span><span>{formatLedgerAmount(ledgerInvoiceDetail.balanceDue)}</span></div>
       </div>
 
@@ -1645,6 +1779,73 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
     </tbody>
   </table>
 </section>
+{ledgerPrintData && (
+  <section className="print-only print-ledger-root" dir="rtl">
+    <h1 className="print-ledger-title">دفتر حساب مشتری</h1>
+    <div className="print-ledger-customer">
+      <p><strong>نام مشتری:</strong> {ledgerPrintData.contact.name}</p>
+      <p><strong>نوع حساب:</strong> {typeLabel(ledgerPrintData.contact.type)}</p>
+      <p><strong>تلفن:</strong> {ledgerPrintData.contact.phone || "—"}</p>
+      <p><strong>بازه:</strong> {ledgerPrintData.startDate ?? "ابتدا"} تا {ledgerPrintData.endDate ?? "امروز"}</p>
+      <p><strong>واحد پول:</strong> {currencyUnit === "TOMAN" ? "تومان" : "ریال"}</p>
+      <p><strong>تاریخ چاپ:</strong> {formatInvoiceDate(new Date())}</p>
+    </div>
+    <div className="print-ledger-summary">
+      <p><strong>مانده اول دوره:</strong> {formatLedgerAmount(ledgerPrintData.summary.openingBalance)}</p>
+      <p><strong>مجموع بدهکاری:</strong> {formatLedgerAmount(ledgerPrintData.summary.totalDebit)}</p>
+      <p><strong>مجموع بستانکاری:</strong> {formatLedgerAmount(ledgerPrintData.summary.totalCredit)}</p>
+      <p><strong>اعتبار قابل استفاده مشتری:</strong> {formatLedgerAmount(ledgerPrintData.customerCredit?.availableAmount ?? "0")}</p>
+      <p><strong>مانده حساب:</strong> {formatLedgerAmount(ledgerPrintData.summary.balance)}</p>
+      <p>
+        <strong>وضعیت:</strong>{" "}
+        {BigInt(ledgerPrintData.summary.balance) > 0n
+          ? "مشتری به کسب‌وکار بدهکار است"
+          : BigInt(ledgerPrintData.summary.balance) < 0n
+            ? "کسب‌وکار به مشتری بدهکار است"
+            : "حساب تسویه است"}
+      </p>
+    </div>
+    <table className="print-invoice-table">
+      <thead>
+        <tr>
+          <th>ردیف</th>
+          <th>تاریخ</th>
+          <th>شرح و مرجع</th>
+          <th>بدهکاری</th>
+          <th>بستانکاری</th>
+          <th>مانده</th>
+        </tr>
+      </thead>
+      <tbody>
+        {ledgerPrintData.entries.length === 0 ? (
+          <tr><td colSpan={6}>در این بازه تراکنشی ثبت نشده است.</td></tr>
+        ) : ledgerPrintData.entries.map((entry, index) => (
+          <tr key={entry.id}>
+            <td>{new Intl.NumberFormat("fa-IR").format(index + 1)}</td>
+            <td>{formatInvoiceDate(entry.date)}</td>
+            <td>
+              {entry.title}
+              {entry.reference ? ` · ${entry.reference}` : ""}
+              {entry.description ? ` · ${entry.description}` : ""}
+              {entry.direction === "INFO" && entry.kind?.startsWith("CUSTOMER_CREDIT")
+                ? ` · مبلغ: ${formatLedgerAmount(entry.amount)}`
+                : ""}
+              {entry.paymentMethod
+                ? ` · روش پرداخت: ${paymentMethodLabels[entry.paymentMethod] ?? entry.paymentMethod}`
+                : ""}
+            </td>
+            <td>{entry.direction === "DEBIT" ? formatLedgerAmount(entry.amount) : "—"}</td>
+            <td>{entry.direction === "CREDIT" ? formatLedgerAmount(entry.amount) : "—"}</td>
+            <td>{formatLedgerAmount(entry.balance)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+    <p className="print-ledger-count">
+      تعداد تراکنش‌ها: {new Intl.NumberFormat("fa-IR").format(ledgerPrintData.summary.transactionCount)}
+    </p>
+  </section>
+)}
     </section>
   );
 }

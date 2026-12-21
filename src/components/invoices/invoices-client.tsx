@@ -187,6 +187,7 @@ type Invoice = {
   contactPhoneSnapshot?: string | null;
   contactAddressSnapshot?: string | null;
   paidCreditedAmount?: string;
+  creditAppliedAmount?: string;
   returnsAmount?: string;
   netAmount?: string;
   balanceDue?: string;
@@ -392,10 +393,11 @@ function settlementBadge(invoice: Invoice) {
   if (invoice.balanceDue === undefined || invoice.paidCreditedAmount === undefined) return null;
   const balanceDue = BigInt(invoice.balanceDue);
   const paidCredited = BigInt(invoice.paidCreditedAmount);
+  const creditApplied = BigInt(invoice.creditAppliedAmount ?? "0");
   if (balanceDue <= 0n) {
     return { label: "تسویه‌شده", className: "bg-emerald-500/10 text-emerald-400" };
   }
-  if (paidCredited > 0n) {
+  if (paidCredited + creditApplied > 0n) {
     return { label: "تسویه جزئی", className: "bg-amber-500/10 text-amber-300" };
   }
   return { label: "دارای مانده", className: "bg-rose-500/10 text-rose-300" };
@@ -1197,6 +1199,10 @@ const detailNetProfit = detailInvoice
   : 0n;
   const submitInvoice = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!navigator.onLine && editingInvoice) {
+      setError("ویرایش فاکتور در حالت آفلاین قابل انجام نیست؛ تاریخچه فقط قابل مشاهده است.");
+      return;
+    }
     setSaving(true);
     setError("");
     setSuccess("");
@@ -1462,6 +1468,10 @@ const detailNetProfit = detailInvoice
   };
 
   const issueInvoice = async (invoice: Invoice) => {
+    if (!navigator.onLine) {
+      setError("صدور فاکتور در حالت آفلاین قابل انجام نیست؛ این عملیات باید پس از اتصال به سرور انجام شود.");
+      return;
+    }
     setSaving(true);
     setError("");
 
@@ -1504,6 +1514,10 @@ const detailNetProfit = detailInvoice
   };
 
   const cancelInvoice = async (invoice: Invoice) => {
+    if (!navigator.onLine) {
+      setError("لغو فاکتور در حالت آفلاین قابل انجام نیست؛ برای حفظ موجودی و حسابداری باید به سرور متصل شوید.");
+      return;
+    }
     if (!window.confirm(`فاکتور ${invoice.invoiceNumber} لغو شود؟`)) return;
 
     setSaving(true);
@@ -1525,6 +1539,10 @@ const detailNetProfit = detailInvoice
   };
 
   const deleteInvoice = async (invoice: Invoice) => {
+    if (!navigator.onLine) {
+      setError("حذف یا اصلاح آثار فاکتور در حالت آفلاین قابل انجام نیست؛ این عملیات فقط آنلاین مجاز است.");
+      return;
+    }
     if (invoice.status === "CANCELLED") return;
     const confirmation = invoice.status === "DRAFT"
       ? `پیش‌نویس ${invoice.invoiceNumber} حذف شود؟`
@@ -1625,6 +1643,10 @@ const detailNetProfit = detailInvoice
 
   const submitInvoiceReturn = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!navigator.onLine) {
+      setError("ثبت مرجوعی در حالت آفلاین قابل انجام نیست؛ برای جلوگیری از اختلاف موجودی و مالی، این عملیات فقط آنلاین مجاز است.");
+      return;
+    }
     if (!detailInvoice) return;
     const selectedItems = detailInvoice.items.flatMap((item) => {
       const quantity = normalizeDigits(returnQuantities[item.id ?? ""] ?? "0");
@@ -2790,6 +2812,13 @@ const detailNetProfit = detailInvoice
                   <span>مبلغ نهایی</span>
                   <span className="text-green-400">{formatMoney(detailInvoice.netAmount ?? detailInvoice.total, currencyUnit)}</span>
                 </div>
+                {detailInvoice.creditAppliedAmount &&
+                  BigInt(detailInvoice.creditAppliedAmount) > 0n && (
+                    <div className="flex justify-between text-cyan-300">
+                      <span>اعتبار مشتری مصرف‌شده</span>
+                      <span>{formatMoney(detailInvoice.creditAppliedAmount, currencyUnit)}</span>
+                    </div>
+                  )}
                 {detailInvoice.type === "SALE" &&
                   detailInvoice.status === "ISSUED" &&
                   detailInvoice.balanceDue !== undefined && (

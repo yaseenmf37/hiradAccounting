@@ -1,7 +1,7 @@
 "use client";
 
-import { Download, RefreshCw, Wifi, WifiOff } from "lucide-react";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { Download, HardDrive, RefreshCw, Wifi, WifiOff } from "lucide-react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   getActiveOfflineWorkspace,
   getOfflineOutboxOperations,
@@ -41,6 +41,7 @@ export default function PwaControls() {
     getConnectionStatus,
     () => true
   );
+  const [networkUnavailable, setNetworkUnavailable] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(
     null
   );
@@ -48,6 +49,9 @@ export default function PwaControls() {
   const [snapshotStatus, setSnapshotStatus] = useState<
     "pending" | "complete" | "error" | "unavailable" | null
   >(null);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [lastSnapshotAt, setLastSnapshotAt] = useState<string | null>(null);
+  const [lastSuccessfulSyncAt, setLastSuccessfulSyncAt] = useState<string | null>(null);
   const [outboxStatus, setOutboxStatus] = useState<{
     pending: number;
     errors: number;
@@ -56,8 +60,20 @@ export default function PwaControls() {
   const [registration, setRegistration] =
     useState<ServiceWorkerRegistration | null>(null);
   const [updateReady, setUpdateReady] = useState(false);
+  const [persistentStorage, setPersistentStorage] = useState<
+    "unknown" | "supported" | "persistent" | "denied" | "unsupported"
+  >("unknown");
+  const [storageEstimate, setStorageEstimate] = useState<{
+    usage: number | null;
+    quota: number | null;
+  }>({ usage: null, quota: null });
+  const [requestingPersistentStorage, setRequestingPersistentStorage] =
+    useState(false);
+  const persistentStorageRequested = useRef(false);
 
   useEffect(() => {
+    const handleNetworkUnavailable = () => setNetworkUnavailable(true);
+    const handleNetworkRestored = () => setNetworkUnavailable(false);
     const handleInstallPrompt = (event: Event) => {
       if (!isInstallPromptEvent(event)) return;
       event.preventDefault();
@@ -74,6 +90,9 @@ export default function PwaControls() {
           setSnapshotStatus(
             workspace ? workspace.snapshotStatus ?? "unavailable" : null
           );
+          setSnapshotError(workspace?.lastSnapshotError ?? null);
+          setLastSnapshotAt(workspace?.lastSnapshotAt ?? null);
+          setLastSuccessfulSyncAt(workspace?.lastSuccessfulSyncAt ?? null);
           if (!workspace || !isOfflineWorkspaceUnlocked(workspace.accountKey)) {
             setOutboxStatus(null);
             return;
@@ -101,6 +120,14 @@ export default function PwaControls() {
 
     window.addEventListener("beforeinstallprompt", handleInstallPrompt);
     window.addEventListener("appinstalled", handleInstalled);
+    window.addEventListener(
+      "hirad-offline-network-unavailable",
+      handleNetworkUnavailable
+    );
+    window.addEventListener(
+      "hirad-offline-network-restored",
+      handleNetworkRestored
+    );
     window.addEventListener("hirad-offline-storage-error", handleStorageError);
     window.addEventListener("hirad-offline-storage-ready", handleStorageReady);
     window.addEventListener("hirad-offline-snapshot-updated", refreshSnapshotStatus);
@@ -110,6 +137,40 @@ export default function PwaControls() {
     window.addEventListener("hirad-offline-outbox-updated", refreshSnapshotStatus);
     window.addEventListener("hirad-offline-sync-succeeded", refreshSnapshotStatus);
     refreshSnapshotStatus();
+
+    const refreshStorageStatus = () => {
+      if (!("storage" in navigator) || !navigator.storage) {
+        setPersistentStorage("unsupported");
+        return;
+      }
+      void Promise.all([
+        navigator.storage.persisted?.() ?? Promise.resolve(false),
+        navigator.storage.estimate?.() ??
+          Promise.resolve({ usage: undefined, quota: undefined }),
+      ])
+        .then(([persisted, estimate]) => {
+          if (!active) return;
+          setPersistentStorage(
+            persisted
+              ? "persistent"
+              : "persist" in navigator.storage
+                ? "supported"
+                : "unsupported",
+          );
+          setStorageEstimate({
+            usage:
+              typeof estimate.usage === "number" ? estimate.usage : null,
+            quota:
+              typeof estimate.quota === "number" ? estimate.quota : null,
+          });
+        })
+        .catch((error: unknown) => {
+          console.warn("Browser storage status could not be read:", error);
+          if (active) setPersistentStorage("unsupported");
+        });
+    };
+    refreshStorageStatus();
+    document.addEventListener("visibilitychange", refreshStorageStatus);
 
     if (process.env.NODE_ENV === "production" && "serviceWorker" in navigator) {
       navigator.serviceWorker
@@ -151,6 +212,14 @@ export default function PwaControls() {
       active = false;
       window.removeEventListener("beforeinstallprompt", handleInstallPrompt);
       window.removeEventListener("appinstalled", handleInstalled);
+      window.removeEventListener(
+        "hirad-offline-network-unavailable",
+        handleNetworkUnavailable
+      );
+      window.removeEventListener(
+        "hirad-offline-network-restored",
+        handleNetworkRestored
+      );
       window.removeEventListener("hirad-offline-storage-error", handleStorageError);
       window.removeEventListener("hirad-offline-storage-ready", handleStorageReady);
       window.removeEventListener("hirad-offline-snapshot-updated", refreshSnapshotStatus);
@@ -159,6 +228,7 @@ export default function PwaControls() {
       window.removeEventListener("hirad-offline-workspace-locked", refreshSnapshotStatus);
       window.removeEventListener("hirad-offline-outbox-updated", refreshSnapshotStatus);
       window.removeEventListener("hirad-offline-sync-succeeded", refreshSnapshotStatus);
+      document.removeEventListener("visibilitychange", refreshStorageStatus);
     };
   }, []);
 
@@ -179,10 +249,46 @@ export default function PwaControls() {
     registration.waiting.postMessage({ type: "SKIP_WAITING" });
   }
 
+  async function requestPersistentStorage() {
+    if (
+      requestingPersistentStorage ||
+      persistentStorageRequested.current ||
+      !("storage" in navigator) ||
+      !("persist" in navigator.storage)
+    ) {
+      return;
+    }
+    persistentStorageRequested.current = true;
+    setRequestingPersistentStorage(true);
+    try {
+      const persisted = await navigator.storage.persist();
+      setPersistentStorage(persisted ? "persistent" : "denied");
+      if (persisted) {
+        window.dispatchEvent(new Event("hirad-offline-storage-ready"));
+      } else {
+        console.warn("Persistent browser storage was not granted by browser policy.");
+      }
+    } catch (error: unknown) {
+      console.warn("Persistent browser storage request failed:", error);
+      setPersistentStorage("denied");
+    } finally {
+      setRequestingPersistentStorage(false);
+    }
+  }
+
+  function formatStorageBytes(bytes: number | null) {
+    if (bytes === null) return "نامشخص";
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} کیلوبایت`;
+    if (bytes < 1024 * 1024 * 1024) {
+      return `${(bytes / 1024 / 1024).toFixed(1)} مگابایت`;
+    }
+    return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} گیگابایت`;
+  }
+
   return (
     <div className="flex min-h-8 items-center justify-between gap-2 border-b border-[#222d38] bg-[#0b0f14] px-4 py-1 text-[11px] text-slate-400">
       <span className="inline-flex items-center gap-1.5" role="status">
-        {online ? (
+        {online && !networkUnavailable ? (
           <>
             <Wifi aria-hidden="true" className="size-3 text-emerald-400" />
             آنلاین
@@ -196,7 +302,19 @@ export default function PwaControls() {
       </span>
       <span className="flex items-center gap-2">
         {snapshotStatus && (
-          <span role="status" className="hidden text-slate-400 sm:inline">
+          <span
+            role="status"
+            title={[
+              snapshotError ? `خطا: ${snapshotError}` : null,
+              lastSnapshotAt
+                ? `آخرین دریافت کامل: ${new Date(lastSnapshotAt).toLocaleString("fa-IR")}`
+                : null,
+              lastSuccessfulSyncAt
+                ? `آخرین همگام‌سازی موفق: ${new Date(lastSuccessfulSyncAt).toLocaleString("fa-IR")}`
+                : null,
+            ].filter(Boolean).join("\n")}
+            className="hidden text-slate-400 sm:inline"
+          >
             اطلاعات آفلاین:{" "}
             {snapshotStatus === "complete"
               ? "آماده"
@@ -222,6 +340,40 @@ export default function PwaControls() {
             ذخیرهٔ آفلاین ناموفق بود
           </span>
         )}
+        {persistentStorage === "persistent" ? (
+          <span
+            role="status"
+            title={`حافظه استفاده‌شده: ${formatStorageBytes(storageEstimate.usage)} از ${formatStorageBytes(storageEstimate.quota)}`}
+            className="hidden items-center gap-1 text-emerald-400 sm:inline-flex"
+          >
+            <HardDrive aria-hidden="true" className="size-3" />
+            ذخیره پایدار
+          </span>
+        ) : persistentStorage === "denied" ? (
+          <span
+            role="status"
+            title="مرورگر مجوز ذخیره پایدار را نداد؛ داده‌های فعلی و صف آفلاین همچنان در حافظه معمول نگهداری می‌شوند."
+            className="hidden items-center gap-1 text-amber-400 sm:inline-flex"
+          >
+            <HardDrive aria-hidden="true" className="size-3" />
+            مجوز پایدار رد شد
+          </span>
+        ) : persistentStorage === "unsupported" ? (
+          <span role="status" className="hidden text-slate-500 sm:inline">
+            ذخیره پایدار پشتیبانی نمی‌شود
+          </span>
+        ) : persistentStorage === "supported" ? (
+          <button
+            type="button"
+            onClick={() => void requestPersistentStorage()}
+            disabled={requestingPersistentStorage || persistentStorageRequested.current}
+            title={`استفاده‌شده: ${formatStorageBytes(storageEstimate.usage)} از ${formatStorageBytes(storageEstimate.quota)}. درخواست فقط با اقدام کاربر و فقط یک بار ارسال می‌شود.`}
+            className="inline-flex items-center gap-1 rounded px-2 py-1 text-amber-300 transition hover:bg-[#18222d] disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <HardDrive aria-hidden="true" className="size-3" />
+            {requestingPersistentStorage ? "در حال درخواست..." : "محافظت از داده آفلاین"}
+          </button>
+        ) : null}
         {installPrompt && (
           <button
             type="button"

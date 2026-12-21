@@ -99,6 +99,31 @@ export type OfflineWorkspace = {
   lastOnlineAt: string;
   snapshotStatus?: "pending" | "complete" | "error";
   lastSnapshotAt?: string | null;
+  lastSnapshotError?: string | null;
+  lastSuccessfulSyncAt?: string | null;
+  authorization?: OfflineAuthorizationSnapshot;
+};
+
+export type OfflineAuthorizationSnapshot = {
+  version: 1;
+  capturedAt: string;
+  userId: string;
+  username: string;
+  fullName: string;
+  role: "SUPER_ADMIN" | "BUSINESS_OWNER";
+  isActive: boolean;
+  businessId: string | null;
+  businessName: string | null;
+  businessActive: boolean;
+  permissions: {
+    viewAccounting: boolean;
+    createOfflineRecords: boolean;
+    editFinancialRecords: boolean;
+    cancelFinancialRecords: boolean;
+    adjustInventory: boolean;
+    processReturns: boolean;
+    clearChecks: boolean;
+  };
 };
 
 export type OfflineOutboxOperation = {
@@ -155,6 +180,7 @@ let originalFetch: typeof window.fetch | null = null;
 const encryptionKeys = new Map<string, Promise<CryptoKey>>();
 const encryptionKeyIds = new Map<string, string>();
 const unlockedAccounts = new Set<string>();
+const offlineAuthorizations = new Map<string, OfflineAuthorizationSnapshot>();
 const workspaceBootstrapRuns = new Map<string, Promise<void>>();
 const responseStorageFailures = new WeakMap<Response, {
   url: string;
@@ -824,6 +850,7 @@ function lockOfflineAccountInMemory(account: string) {
   unlockedAccounts.delete(account);
   encryptionKeys.delete(account);
   encryptionKeyIds.delete(account);
+  offlineAuthorizations.delete(account);
   if (configuredAccountKey === account) configuredAccountKey = null;
   window.dispatchEvent(new CustomEvent("hirad-offline-workspace-locked", {
     detail: { account },
@@ -964,13 +991,97 @@ export function isOfflineWorkspaceUnlocked(account: string) {
   return unlockedAccounts.has(account) && encryptionKeys.has(account);
 }
 
+export function getOfflineAuthorization(account: string) {
+  return offlineAuthorizations.get(account) ?? null;
+}
+
+export async function saveOfflineAuthorization(
+  account: string,
+  authorization: OfflineAuthorizationSnapshot,
+) {
+  if (!authorization || !isValidOfflineAuthorization(authorization, account)) {
+    throw new Error("Authorization snapshot is invalid; it was not saved.");
+  }
+  const serialized = new TextEncoder().encode(JSON.stringify(authorization));
+  await saveResponse(
+    account,
+    "/__offline_authorization",
+    authorization,
+    serialized.byteLength,
+  );
+  offlineAuthorizations.set(account, authorization);
+}
+
+export async function loadOfflineAuthorization(account: string) {
+  const cached = await findResponse(account, "/__offline_authorization");
+  const authorization =
+    cached?.payload &&
+    typeof cached.payload === "object" &&
+    !Array.isArray(cached.payload)
+      ? cached.payload as OfflineAuthorizationSnapshot
+      : null;
+  if (!authorization || !isValidOfflineAuthorization(authorization, account)) {
+    offlineAuthorizations.delete(account);
+    return null;
+  }
+  offlineAuthorizations.set(account, authorization);
+  return authorization;
+}
+
+export function isValidOfflineAuthorization(
+  authorization: OfflineAuthorizationSnapshot | null | undefined,
+  account: string,
+  now = new Date(),
+) {
+  if (!authorization || authorization.version !== 1) return false;
+  if (
+    authorization.userId.length === 0 ||
+    authorization.businessId === null ||
+    account !== accountKey(authorization.userId, authorization.businessId)
+  ) {
+    return false;
+  }
+  if (
+    !authorization.isActive ||
+    !authorization.businessActive ||
+    authorization.role !== "BUSINESS_OWNER"
+  ) {
+    return false;
+  }
+  if (
+    authorization.permissions.editFinancialRecords ||
+    authorization.permissions.cancelFinancialRecords ||
+    authorization.permissions.adjustInventory ||
+    authorization.permissions.processReturns ||
+    authorization.permissions.clearChecks
+  ) {
+    return false;
+  }
+  const capturedAt = Date.parse(authorization.capturedAt);
+  if (!Number.isFinite(capturedAt)) return false;
+  const age = now.getTime() - capturedAt;
+  return age >= 0 && age <= 7 * 24 * 60 * 60 * 1000;
+}
+
+function notifyNetworkAvailability(available: boolean) {
+  window.dispatchEvent(
+    new Event(
+      available
+        ? "hirad-offline-network-restored"
+        : "hirad-offline-network-unavailable",
+    ),
+  );
+}
+
 function notifyOfflineWorkspaceUnlocked(account: string) {
   window.dispatchEvent(new CustomEvent("hirad-offline-workspace-unlocked", {
     detail: { account },
   }));
 }
 
-export function configureOfflineWorkspace(workspace: Omit<OfflineWorkspace, "accountKey" | "lastOnlineAt">) {
+export function configureOfflineWorkspace(
+  workspace: Omit<OfflineWorkspace, "accountKey" | "lastOnlineAt" | "authorization">,
+) {
   if (typeof window === "undefined" || !workspace.businessId) return;
 
   const account = accountKey(workspace.userId, workspace.businessId);
@@ -999,6 +1110,7 @@ export function configureOfflineWorkspace(workspace: Omit<OfflineWorkspace, "acc
       response = await networkFetch(input, init);
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") throw error;
+      notifyNetworkAvailability(false);
       try {
         const cached = isOfflineWorkspaceUnlocked(account)
           ? await findResponse(account, url.pathname + url.search)
@@ -1024,12 +1136,14 @@ export function configureOfflineWorkspace(workspace: Omit<OfflineWorkspace, "acc
         );
       }
 
-      return Response.json(
-        { message: "این اطلاعات در حافظه آفلاین موجود نیست؛ پس از اتصال دوباره تلاش کنید." },
-        { status: 503, headers: { "X-Hirad-Offline-Cache": "miss" } },
+      const offlineCacheMiss = new TypeError(
+        "این درخواست در حافظه آفلاین موجود نیست؛ پس از اتصال دوباره تلاش کنید."
       );
+      Object.defineProperty(offlineCacheMiss, "cause", { value: error });
+      throw offlineCacheMiss;
     }
 
+    notifyNetworkAvailability(true);
     if (!response.ok || !response.headers.get("content-type")?.includes("application/json")) {
       return response;
     }
@@ -1101,7 +1215,8 @@ export async function getActiveOfflineWorkspace() {
 export async function setOfflineSnapshotStatus(
   account: string,
   status: NonNullable<OfflineWorkspace["snapshotStatus"]>,
-  lastSnapshotAt?: string
+  lastSnapshotAt?: string,
+  lastSnapshotError?: string | null,
 ) {
   const database = await openDatabase();
   const transaction = database.transaction(WORKSPACE_STORE, "readwrite");
@@ -1116,6 +1231,11 @@ export async function setOfflineSnapshotStatus(
       ...workspace,
       snapshotStatus: status,
       ...(lastSnapshotAt ? { lastSnapshotAt } : {}),
+      ...(lastSnapshotError !== undefined
+        ? { lastSnapshotError }
+        : status === "pending"
+          ? { lastSnapshotError: null }
+          : {}),
     });
   };
   await new Promise<void>((resolve, reject) => {
@@ -1126,6 +1246,31 @@ export async function setOfflineSnapshotStatus(
       reject(transaction.error ?? new Error("ذخیره وضعیت دریافت داده‌ها لغو شد."));
   });
   window.dispatchEvent(new Event("hirad-offline-snapshot-updated"));
+}
+
+export async function setOfflineLastSuccessfulSync(account: string) {
+  const database = await openDatabase();
+  const transaction = database.transaction(WORKSPACE_STORE, "readwrite");
+  const store = transaction.objectStore(WORKSPACE_STORE);
+  const request = store.get(ACTIVE_WORKSPACE_KEY);
+  request.onsuccess = () => {
+    const workspace = request.result as
+      | (OfflineWorkspace & { key: string })
+      | undefined;
+    if (workspace?.accountKey !== account) return;
+    store.put({
+      ...workspace,
+      lastSuccessfulSyncAt: new Date().toISOString(),
+    });
+  };
+  await new Promise<void>((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () =>
+      reject(transaction.error ?? new Error("زمان همگام‌سازی ذخیره نشد."));
+    transaction.onabort = () =>
+      reject(transaction.error ?? new Error("ذخیره زمان همگام‌سازی لغو شد."));
+  });
+  window.dispatchEvent(new Event("hirad-offline-sync-succeeded"));
 }
 
 export async function bootstrapOfflineWorkspace(account: string) {
@@ -1148,6 +1293,8 @@ async function performWorkspaceBootstrap(account: string) {
   if (!isOfflineWorkspaceUnlocked(account)) return;
   const invoiceIds = new Set<string>();
   const contactIds = new Set<string>();
+  const productIds = new Set<string>();
+  const returnIds = new Set<string>();
   const datasets: {
     path: string;
     params: Record<string, string>;
@@ -1221,8 +1368,17 @@ async function performWorkspaceBootstrap(account: string) {
           throw new Error(`Incomplete offline bootstrap response from ${dataset.path}`);
         }
         const records = (result as Record<string, unknown>)[dataset.collection] as unknown[];
-        if (dataset.collection === "invoices" || dataset.collection === "contacts") {
-          const ids = dataset.collection === "invoices" ? invoiceIds : contactIds;
+        if (
+          dataset.collection === "invoices" ||
+          dataset.collection === "contacts" ||
+          dataset.collection === "products"
+        ) {
+          const ids =
+            dataset.collection === "invoices"
+              ? invoiceIds
+              : dataset.collection === "contacts"
+                ? contactIds
+                : productIds;
           for (const record of records) {
             if (
               record &&
@@ -1246,6 +1402,43 @@ async function performWorkspaceBootstrap(account: string) {
       } while (cursor);
     }
 
+    for (const productId of productIds) {
+      if (!isOfflineWorkspaceUnlocked(account)) return;
+      const detailUrl = `/api/products/${encodeURIComponent(productId)}`;
+      const detailResponse = await fetch(detailUrl, { cache: "no-store" });
+      if (!isOfflineWorkspaceUnlocked(account)) return;
+      assertResponseWasSaved(detailResponse, detailUrl);
+      if (!detailResponse.ok) {
+        throw new Error(`Offline bootstrap failed for ${detailUrl}: ${detailResponse.status}`);
+      }
+      const detailResult: unknown = await detailResponse.json();
+      if (
+        !detailResult ||
+        typeof detailResult !== "object" ||
+        Array.isArray(detailResult) ||
+        typeof (detailResult as Record<string, unknown>).product !== "object"
+      ) {
+        throw new Error(`Invalid offline product detail response from ${detailUrl}`);
+      }
+
+      const requestUrl = `/api/products/${encodeURIComponent(productId)}/movements`;
+      const response = await fetch(requestUrl, { cache: "no-store" });
+      if (!isOfflineWorkspaceUnlocked(account)) return;
+      assertResponseWasSaved(response, requestUrl);
+      if (!response.ok) {
+        throw new Error(`Offline bootstrap failed for ${requestUrl}: ${response.status}`);
+      }
+      const result: unknown = await response.json();
+      if (
+        !result ||
+        typeof result !== "object" ||
+        Array.isArray(result) ||
+        !Array.isArray((result as Record<string, unknown>).movements)
+      ) {
+        throw new Error(`Invalid offline bootstrap response from ${requestUrl}`);
+      }
+    }
+
     for (const invoiceId of invoiceIds) {
       if (!isOfflineWorkspaceUnlocked(account)) return;
       const requestUrl = `/api/invoices/${encodeURIComponent(invoiceId)}`;
@@ -1267,6 +1460,23 @@ async function performWorkspaceBootstrap(account: string) {
         typeof (invoice as Record<string, unknown>).id !== "string"
       ) {
         throw new Error(`Invalid offline bootstrap response from ${requestUrl}`);
+      }
+
+      const revisionsUrl = `/api/invoices/${encodeURIComponent(invoiceId)}/revisions`;
+      const revisionsResponse = await fetch(revisionsUrl, { cache: "no-store" });
+      if (!isOfflineWorkspaceUnlocked(account)) return;
+      assertResponseWasSaved(revisionsResponse, revisionsUrl);
+      if (!revisionsResponse.ok) {
+        throw new Error(`Offline bootstrap failed for ${revisionsUrl}: ${revisionsResponse.status}`);
+      }
+      const revisionsResult: unknown = await revisionsResponse.json();
+      if (
+        !revisionsResult ||
+        typeof revisionsResult !== "object" ||
+        Array.isArray(revisionsResult) ||
+        !Array.isArray((revisionsResult as Record<string, unknown>).revisions)
+      ) {
+        throw new Error(`Invalid offline revision response from ${revisionsUrl}`);
       }
     }
 
@@ -1322,6 +1532,104 @@ async function performWorkspaceBootstrap(account: string) {
       );
     }
 
+    const needsReviewResponse = await fetch("/api/products/needs-review", {
+      cache: "no-store",
+    });
+    if (!isOfflineWorkspaceUnlocked(account)) return;
+    assertResponseWasSaved(needsReviewResponse, "/api/products/needs-review");
+    if (!needsReviewResponse.ok) {
+      throw new Error(
+        `Offline bootstrap failed for needs-review: ${needsReviewResponse.status}`,
+      );
+    }
+    const needsReviewResult: unknown = await needsReviewResponse.json();
+    if (
+      !needsReviewResult ||
+      typeof needsReviewResult !== "object" ||
+      Array.isArray(needsReviewResult) ||
+      !Array.isArray((needsReviewResult as Record<string, unknown>).lowStock) ||
+      !Array.isArray((needsReviewResult as Record<string, unknown>).backorders)
+    ) {
+      throw new Error("Invalid offline bootstrap response from /api/products/needs-review");
+    }
+
+    let returnCursor: string | null = null;
+    let returnPages = 0;
+    const returnRecords: unknown[] = [];
+    do {
+      const params = new URLSearchParams({ type: "ALL", limit: "100" });
+      if (returnCursor) params.set("cursor", returnCursor);
+      const requestUrl = `/api/returns?${params}`;
+      const returnsResponse = await fetch(requestUrl, { cache: "no-store" });
+      if (!isOfflineWorkspaceUnlocked(account)) return;
+      assertResponseWasSaved(returnsResponse, requestUrl);
+      if (!returnsResponse.ok) {
+        throw new Error(`Offline bootstrap failed for ${requestUrl}: ${returnsResponse.status}`);
+      }
+      const returnsResult: unknown = await returnsResponse.json();
+      if (
+        !returnsResult ||
+        typeof returnsResult !== "object" ||
+        Array.isArray(returnsResult) ||
+        !Array.isArray((returnsResult as Record<string, unknown>).returns) ||
+        !Object.hasOwn(returnsResult, "nextCursor")
+      ) {
+        throw new Error(`Incomplete offline bootstrap response from ${requestUrl}`);
+      }
+      const pageRecords = (returnsResult as { returns: unknown[] }).returns;
+      returnRecords.push(...pageRecords);
+      for (const record of pageRecords) {
+        if (
+          record &&
+          typeof record === "object" &&
+          !Array.isArray(record) &&
+          typeof (record as { id?: unknown }).id === "string" &&
+          ((record as { type?: unknown }).type === "SALE" ||
+            (record as { type?: unknown }).type === "PURCHASE")
+        ) {
+          returnIds.add((record as { id: string }).id);
+        }
+      }
+      const nextCursor = (returnsResult as { nextCursor?: unknown }).nextCursor;
+      if (nextCursor !== null && nextCursor !== undefined && typeof nextCursor !== "string") {
+        throw new Error(`Invalid pagination cursor from ${requestUrl}`);
+      }
+      returnCursor = typeof nextCursor === "string" ? nextCursor : null;
+      returnPages += 1;
+      if (returnPages >= 1000 && returnCursor) {
+        throw new Error("Offline bootstrap page limit reached for /api/returns");
+      }
+    } while (returnCursor);
+
+    for (const returnId of returnIds) {
+      const returnRecord = returnRecords.find(
+        (record) =>
+          record &&
+          typeof record === "object" &&
+          (record as { id?: unknown }).id === returnId,
+      ) as { type?: unknown } | undefined;
+      if (!returnRecord || (returnRecord.type !== "SALE" && returnRecord.type !== "PURCHASE")) {
+        throw new Error("Invalid return record in offline snapshot.");
+      }
+      const requestUrl =
+        `/api/returns/${encodeURIComponent(returnId)}?type=${returnRecord.type}`;
+      const response = await fetch(requestUrl, { cache: "no-store" });
+      if (!isOfflineWorkspaceUnlocked(account)) return;
+      assertResponseWasSaved(response, requestUrl);
+      if (!response.ok) {
+        throw new Error(`Offline bootstrap failed for ${requestUrl}: ${response.status}`);
+      }
+      const result: unknown = await response.json();
+      if (
+        !result ||
+        typeof result !== "object" ||
+        Array.isArray(result) ||
+        typeof (result as Record<string, unknown>).id !== "string"
+      ) {
+        throw new Error(`Invalid offline return detail response from ${requestUrl}`);
+      }
+    }
+
     const dashboardResponse = await fetch("/api/dashboard", { cache: "no-store" });
     if (!isOfflineWorkspaceUnlocked(account)) return;
     assertResponseWasSaved(dashboardResponse, "/api/dashboard");
@@ -1330,11 +1638,62 @@ async function performWorkspaceBootstrap(account: string) {
     }
     await dashboardResponse.json();
 
+    const reportsResponse = await fetch("/api/reports?", { cache: "no-store" });
+    if (!isOfflineWorkspaceUnlocked(account)) return;
+    assertResponseWasSaved(reportsResponse, "/api/reports");
+    if (!reportsResponse.ok) {
+      throw new Error(`Offline bootstrap failed for reports: ${reportsResponse.status}`);
+    }
+    const reportsResult: unknown = await reportsResponse.json();
+    if (
+      !reportsResult ||
+      typeof reportsResult !== "object" ||
+      Array.isArray(reportsResult) ||
+      !Array.isArray((reportsResult as Record<string, unknown>).monthlyPerformance)
+    ) {
+      throw new Error("Invalid offline bootstrap response from /api/reports");
+    }
+    const reportMonths = (reportsResult as {
+      monthlyPerformance: { month?: unknown }[];
+    }).monthlyPerformance;
+    for (const item of reportMonths) {
+      if (typeof item.month !== "string" || !/^\d{4}-\d{2}$/.test(item.month)) {
+        throw new Error("Invalid month in offline report snapshot.");
+      }
+      const [year, month] = item.month.split("-").map(Number);
+      const from = new Date(Date.UTC(year, month - 1, 1));
+      const to = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
+      const params = new URLSearchParams({
+        from: from.toISOString(),
+        to: to.toISOString(),
+      });
+      const requestUrl = `/api/reports?${params}`;
+      const response = await fetch(requestUrl, { cache: "no-store" });
+      if (!isOfflineWorkspaceUnlocked(account)) return;
+      assertResponseWasSaved(response, requestUrl);
+      if (!response.ok) {
+        throw new Error(`Offline bootstrap failed for ${requestUrl}: ${response.status}`);
+      }
+      const result: unknown = await response.json();
+      if (
+        !result ||
+        typeof result !== "object" ||
+        Array.isArray(result) ||
+        !Array.isArray((result as Record<string, unknown>).productPerformance)
+      ) {
+        throw new Error(`Invalid offline report detail response from ${requestUrl}`);
+      }
+    }
+
     await setOfflineSnapshotStatus(account, "complete", new Date().toISOString());
   } catch (error) {
     if (!isOfflineWorkspaceUnlocked(account)) return;
     try {
-      await setOfflineSnapshotStatus(account, "error");
+      const message =
+        error instanceof Error
+          ? error.message
+          : "دریافت کامل اطلاعات آفلاین ناموفق بود.";
+      await setOfflineSnapshotStatus(account, "error", undefined, message);
     } catch (statusError) {
       throw new AggregateError(
         [error, statusError],
@@ -1384,6 +1743,29 @@ export async function enqueueOfflineOperation<T>(
     payload: T;
   }
 ) {
+  const authorization = offlineAuthorizations.get(account);
+  if (!isValidOfflineAuthorization(authorization, account)) {
+    throw new Error("مجوز آفلاین معتبر نیست؛ عملیات محلی مجاز نیست.");
+  }
+  if (
+    !authorization?.permissions.createOfflineRecords ||
+    !["invoice", "contact", "payment", "expense"].includes(operation.entityType)
+  ) {
+    throw new Error("این عملیات در حالت آفلاین مجاز نیست.");
+  }
+  const payload = operation.payload as { path?: unknown; method?: unknown };
+  const allowedPaths: Record<string, string> = {
+    invoice: "/api/invoices",
+    contact: "/api/contacts",
+    payment: "/api/payments",
+    expense: "/api/expenses",
+  };
+  if (
+    payload.path !== allowedPaths[operation.entityType] ||
+    payload.method !== "POST"
+  ) {
+    throw new Error("این مسیر عملیات در صف آفلاین مجاز نیست.");
+  }
   const key = await getAccountEncryptionKey(account);
   const keyId = encryptionKeyIds.get(account);
   if (!keyId) throw new Error("نسخه کلید محلی مشخص نیست؛ برای حفظ عملیات، ذخیره در صف متوقف شد.");

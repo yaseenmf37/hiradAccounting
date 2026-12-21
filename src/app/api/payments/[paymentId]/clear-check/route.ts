@@ -3,7 +3,11 @@ import { z } from "zod";
 import { PaymentMethod, PaymentStatus, Prisma } from "@prisma/client";
 import { getCurrentUser } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { getCreditedPaymentAmount } from "@/lib/payment-allocation";
+import {
+  getCreditedPaymentAmount,
+  isCheckClearanceWithinInvoiceTotal,
+} from "@/lib/payment-allocation";
+import { activateCreditsForPayments } from "@/lib/customer-credit";
 
 type RouteContext = {
   params: Promise<{ paymentId: string }>;
@@ -52,6 +56,10 @@ export async function POST(request: NextRequest, context: RouteContext) {
                 where: { status: PaymentStatus.CONFIRMED },
                 select: { id: true, amount: true, discountAmount: true, method: true, checkClearedAt: true },
               },
+              creditApplications: {
+                where: { status: "ACTIVE" },
+                select: { amount: true },
+              },
             },
           },
         },
@@ -89,6 +97,10 @@ export async function POST(request: NextRequest, context: RouteContext) {
                   where: { status: PaymentStatus.CONFIRMED },
                   select: { id: true, amount: true, discountAmount: true, method: true, checkClearedAt: true },
                 },
+                creditApplications: {
+                  where: { status: "ACTIVE" },
+                  select: { amount: true },
+                },
               },
             },
           },
@@ -98,6 +110,24 @@ export async function POST(request: NextRequest, context: RouteContext) {
             sibling.status === PaymentStatus.CONFIRMED && !sibling.checkClearedAt,
         );
         if (pendingSiblings.length === 0) throw new Error("CHECK_ALREADY_CLEARED");
+
+        const pendingCredits = await tx.customerCredit.findMany({
+          where: {
+            businessId,
+            sourcePaymentId: { in: pendingSiblings.map((sibling) => sibling.id) },
+            status: "PENDING",
+          },
+          select: { sourcePaymentId: true, amount: true },
+        });
+        const pendingCreditByPaymentId = new Map<string, bigint>();
+        for (const credit of pendingCredits) {
+          if (!credit.sourcePaymentId) continue;
+          pendingCreditByPaymentId.set(
+            credit.sourcePaymentId,
+            (pendingCreditByPaymentId.get(credit.sourcePaymentId) ?? 0n) +
+              credit.amount,
+          );
+        }
 
         for (const sibling of pendingSiblings) {
           if (!sibling.invoiceId || !sibling.invoice) continue;
@@ -110,13 +140,18 @@ export async function POST(request: NextRequest, context: RouteContext) {
             ...sibling.invoice.salesReturns,
             ...sibling.invoice.purchaseReturns,
           ].reduce((sum, item) => sum + item.total, 0n);
-          if (
-            alreadyPaid +
-              sibling.amount +
-              sibling.discountAmount +
-              returnedAmount >
-            sibling.invoice.total
-          ) {
+          const creditApplied = sibling.invoice.creditApplications.reduce(
+            (sum, application) => sum + application.amount,
+            0n,
+          );
+          if (!isCheckClearanceWithinInvoiceTotal({
+            total: sibling.invoice.total,
+            returnsAmount: returnedAmount,
+            settledPaymentAmount: alreadyPaid,
+            checkAmount: sibling.amount + sibling.discountAmount,
+            appliedCreditAmount: creditApplied,
+            pendingCreditAmount: pendingCreditByPaymentId.get(sibling.id) ?? 0n,
+          })) {
             throw new Error("CHECK_EXCEEDS_BALANCE");
           }
         }
@@ -134,12 +169,25 @@ export async function POST(request: NextRequest, context: RouteContext) {
         if (updatedGroup.count !== pendingSiblings.length) {
           throw new Error("CHECK_ALREADY_CLEARED");
         }
+        await activateCreditsForPayments(
+          tx,
+          businessId,
+          pendingSiblings.map((sibling) => sibling.id),
+        );
         clearedCount = updatedGroup.count;
         clearedGroupId = payment.paymentGroupId;
         return;
       }
 
       if (payment.invoiceId && payment.invoice) {
+        const pendingCredits = await tx.customerCredit.aggregate({
+          where: {
+            businessId,
+            sourcePaymentId: paymentId,
+            status: "PENDING",
+          },
+          _sum: { amount: true },
+        });
         const alreadyPaid = payment.invoice.payments.reduce(
           (sum, item) =>
             item.id === paymentId ? sum : sum + getCreditedPaymentAmount(item),
@@ -149,7 +197,18 @@ export async function POST(request: NextRequest, context: RouteContext) {
           ...payment.invoice.salesReturns,
           ...payment.invoice.purchaseReturns,
         ].reduce((sum, item) => sum + item.total, 0n);
-        if (alreadyPaid + payment.amount + payment.discountAmount + returnedAmount > payment.invoice.total) {
+        const creditApplied = payment.invoice.creditApplications.reduce(
+          (sum, application) => sum + application.amount,
+          0n,
+        );
+        if (!isCheckClearanceWithinInvoiceTotal({
+          total: payment.invoice.total,
+          returnsAmount: returnedAmount,
+          settledPaymentAmount: alreadyPaid,
+          checkAmount: payment.amount + payment.discountAmount,
+          appliedCreditAmount: creditApplied,
+          pendingCreditAmount: pendingCredits._sum.amount ?? 0n,
+        })) {
           throw new Error("CHECK_EXCEEDS_BALANCE");
         }
       }
@@ -165,6 +224,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
         data: { checkClearedAt },
       });
       if (updated.count !== 1) throw new Error("CHECK_ALREADY_CLEARED");
+      await activateCreditsForPayments(tx, businessId, [paymentId]);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
     return NextResponse.json({

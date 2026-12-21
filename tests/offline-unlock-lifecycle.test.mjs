@@ -59,6 +59,12 @@ const networkFetch = async (input, init = {}) => {
       return Response.json({ expense: { id: body.id } });
     }
     if (url.pathname === "/api/payments") {
+      if (Array.isArray(body.invoiceIds)) {
+        return Response.json({
+          payments: [{ id: "server-group-payment" }],
+          paymentGroupId: body.paymentGroupId,
+        });
+      }
       return Response.json({ payment: { id: body.id } });
     }
     throw new Error(`Unexpected POST request: ${url.pathname}`);
@@ -69,6 +75,24 @@ const networkFetch = async (input, init = {}) => {
     return Response.json({ categories: [] });
   }
   if (url.pathname === "/api/dashboard") return Response.json({ total: 0 });
+  if (url.pathname === "/api/reports") {
+    return Response.json({
+      monthlyPerformance: [{ month: "2026-12" }],
+      productPerformance: [],
+    });
+  }
+  if (url.pathname === "/api/products/cached-product/movements") {
+    return Response.json({ movements: [{ id: "movement-1" }] });
+  }
+  if (url.pathname === "/api/products/cached-product") {
+    return Response.json({ product: { id: "cached-product", name: "Cached product" } });
+  }
+  if (url.pathname === "/api/products/needs-review") {
+    return Response.json({ lowStock: [], backorders: [] });
+  }
+  if (url.pathname === "/api/returns") {
+    return Response.json({ returns: [], nextCursor: null, hasNextPage: false });
+  }
   if (url.pathname === "/api/invoices/cached-invoice") {
     detailRequests += 1;
     return Response.json({
@@ -79,6 +103,9 @@ const networkFetch = async (input, init = {}) => {
         purchaseReturns: [{ id: "purchase-return-1", total: "25" }],
       },
     });
+  }
+  if (url.pathname === "/api/invoices/cached-invoice/revisions") {
+    return Response.json({ revisions: [] });
   }
   if (url.pathname === "/api/contacts/cached-contact/ledger") {
     ledgerRequests += 1;
@@ -117,6 +144,7 @@ const networkFetch = async (input, init = {}) => {
   const collection = collections[url.pathname];
   if (collection) {
     const records = {
+      products: [{ id: "cached-product" }],
       contacts: [{ id: "cached-contact" }],
       invoices: [{ id: "cached-invoice" }],
     }[collection] ?? [];
@@ -140,6 +168,27 @@ const userId = "lifecycle-user";
 const businessId = "lifecycle-business";
 const account = storage.getOfflineAccountKey(userId, businessId);
 const password = "lifecycle test password";
+const ownerAuthorization = {
+  version: 1,
+  capturedAt: new Date().toISOString(),
+  userId,
+  username: "lifecycle-user",
+  fullName: "Lifecycle owner",
+  role: "BUSINESS_OWNER",
+  isActive: true,
+  businessId,
+  businessName: "Local test",
+  businessActive: true,
+  permissions: {
+    viewAccounting: true,
+    createOfflineRecords: true,
+    editFinancialRecords: false,
+    cancelFinancialRecords: false,
+    adjustInventory: false,
+    processReturns: false,
+    clearChecks: false,
+  },
+};
 
 async function openDatabase() {
   return new Promise((resolve, reject) => {
@@ -160,12 +209,28 @@ test("login, unlock, bootstrap, lock, reopen, and sync preserve Outbox without d
     businessId,
     businessName: "Local test",
   });
+  await storage.saveOfflineAuthorization(account, ownerAuthorization);
   await storage.bootstrapOfflineWorkspace(account);
   assert.equal(storage.isOfflineWorkspaceUnlocked(account), true);
   assert.equal((await storage.getActiveOfflineWorkspace()).snapshotStatus, "complete");
   assert.equal(detailRequests, 1, "bootstrap captures full invoice details");
   assert.equal(ledgerRequests, 2, "bootstrap captures every contact ledger page");
   assert.equal(contactInvoiceRequests, 2, "bootstrap captures every related-invoice page");
+  assert.equal(
+    (await storage.getCachedEndpointPayloads(
+      account,
+      "/api/products/cached-product/movements",
+    ))[0].movements[0].id,
+    "movement-1",
+    "bootstrap captures product movement history",
+  );
+  const cachedReports = await storage.getCachedEndpointPayloads(account, "/api/reports");
+  assert.equal(
+    cachedReports.find((report) => report.monthlyPerformance)?.monthlyPerformance[0].month,
+    "2026-12",
+    "bootstrap captures the dashboard's default financial report",
+  );
+  assert.equal(cachedReports.length, 2, "bootstrap captures the report and its monthly detail");
   const cachedInvoiceDetail = await storage.getCachedEndpointPayloads(
     account,
     "/api/invoices/cached-invoice",
@@ -183,9 +248,15 @@ test("login, unlock, bootstrap, lock, reopen, and sync preserve Outbox without d
   const offlineDetail = await browserWindow.fetch("/api/invoices/cached-invoice");
   assert.equal(offlineDetail.headers.get("X-Hirad-Offline-Cache"), "true");
   assert.equal((await offlineDetail.json()).invoice.salesReturns.length, 1);
-  const cacheMiss = await browserWindow.fetch("/api/invoices/not-cached");
-  assert.equal(cacheMiss.status, 503, "an offline cache miss returns controlled API JSON");
-  assert.equal(cacheMiss.headers.get("X-Hirad-Offline-Cache"), "miss");
+  await assert.rejects(
+    browserWindow.fetch("/api/invoices/not-cached"),
+    (error) => {
+      assert.ok(error instanceof TypeError);
+      assert.match(error.message, /درخواست در حافظه آفلاین موجود نیست/);
+      return true;
+    },
+    "an offline cache miss rejects as a network failure so client screens can use their snapshots",
+  );
   networkUnavailable = false;
   navigator.onLine = true;
 
@@ -208,6 +279,20 @@ test("login, unlock, bootstrap, lock, reopen, and sync preserve Outbox without d
       path: "/api/payments",
       method: "POST",
       body: { id: "offline-payment-id-0001", invoiceId: "local-invoice-1" },
+    },
+  });
+  await storage.enqueueOfflineOperation(account, {
+    entityType: "payment",
+    entityId: "offline-payment-group-0001",
+    dependsOnOperationIds: ["offline-invoice-operation-0001"],
+    idempotencyKey: "offline-payment-group-0001",
+    payload: {
+      path: "/api/payments",
+      method: "POST",
+      body: {
+        paymentGroupId: "offline-payment-group-0001",
+        invoiceIds: ["local-invoice-1", "existing-invoice-2"],
+      },
     },
   });
   await storage.enqueueOfflineOperation(account, {
@@ -247,7 +332,7 @@ test("login, unlock, bootstrap, lock, reopen, and sync preserve Outbox without d
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
-  assert.equal(records.length, 4, "locking must preserve every encrypted Outbox record");
+  assert.equal(records.length, 5, "locking must preserve every encrypted Outbox record");
   assert.equal(records.every((record) => record.status === "pending"), true);
 
   assert.equal(
@@ -260,19 +345,105 @@ test("login, unlock, bootstrap, lock, reopen, and sync preserve Outbox without d
     businessId,
     businessName: "Local test",
   });
+  await storage.saveOfflineAuthorization(account, ownerAuthorization);
   await storage.bootstrapOfflineWorkspace(account);
   await syncOfflineOutbox(account);
   await syncOfflineOutbox(account);
 
   assert.equal(invoicePosts, 1, "repeated sync calls send the invoice once");
-  assert.equal(postedOperations.length, 4, "each queued create is sent once");
-  const paymentPost = postedOperations.find((entry) => entry.path === "/api/payments");
+  assert.equal(postedOperations.length, 5, "each queued create is sent once");
+  const paymentPost = postedOperations.find(
+    (entry) => entry.path === "/api/payments" && typeof entry.body.invoiceId === "string",
+  );
   assert.equal(paymentPost.body.invoiceId, "server-invoice-1");
   assert.equal(paymentPost.idempotencyKey, "offline-payment-id-0001");
+  const groupedPaymentPost = postedOperations.find((entry) =>
+    Array.isArray(entry.body.invoiceIds),
+  );
+  assert.deepEqual(groupedPaymentPost.body.invoiceIds, [
+    "server-invoice-1",
+    "existing-invoice-2",
+  ]);
+  assert.equal(groupedPaymentPost.idempotencyKey, "offline-payment-group-0001");
   const synced = await storage.getOfflineOutboxOperations(account);
   assert.equal(synced[0].status, "synced");
   assert.equal(synced[0].serverId, "server-invoice-1");
   assert.equal(synced[0].serverNumber, "INV-0001");
+  const syncedGroupPayment = synced.find(
+    (operation) => operation.entityId === "offline-payment-group-0001",
+  );
+  assert.equal(syncedGroupPayment.status, "synced");
+  assert.equal(syncedGroupPayment.serverId, "offline-payment-group-0001");
   assert.equal(synced.every((operation) => operation.status === "synced"), true);
   database.close();
+});
+
+test("offline authorization denies missing, stale, super-admin, and restricted contexts", () => {
+  assert.equal(
+    storage.isValidOfflineAuthorization(null, account),
+    false,
+  );
+  const stale = {
+    ...ownerAuthorization,
+    capturedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+  };
+  assert.equal(
+    storage.isValidOfflineAuthorization(stale, account),
+    false,
+  );
+  assert.equal(
+    storage.isValidOfflineAuthorization(
+      { ...ownerAuthorization, role: "SUPER_ADMIN" },
+      account,
+    ),
+    false,
+  );
+  assert.equal(
+    storage.isValidOfflineAuthorization(
+      {
+        ...ownerAuthorization,
+        permissions: {
+          ...ownerAuthorization.permissions,
+          createOfflineRecords: false,
+        },
+      },
+      account,
+    ),
+    true,
+  );
+  assert.equal(
+    storage.isValidOfflineAuthorization(
+      {
+        ...ownerAuthorization,
+        permissions: {
+          ...ownerAuthorization.permissions,
+          cancelFinancialRecords: true,
+          adjustInventory: true,
+          processReturns: true,
+        },
+      },
+      account,
+    ),
+    false,
+  );
+});
+
+test("encrypted authorization reload and Outbox path allowlist fail closed", async () => {
+  assert.deepEqual(
+    await storage.loadOfflineAuthorization(account),
+    ownerAuthorization,
+  );
+  await assert.rejects(
+    storage.enqueueOfflineOperation(account, {
+      entityType: "invoice",
+      entityId: "unauthorized-cancel",
+      idempotencyKey: "unauthorized-cancel-operation",
+      payload: {
+        path: "/api/invoices/unauthorized-cancel/cancel",
+        method: "POST",
+        body: {},
+      },
+    }),
+    /صف آفلاین مجاز نیست/,
+  );
 });

@@ -3,8 +3,14 @@ import { test } from "node:test";
 import {
   allocatePaymentAcrossInvoices,
   calculateInvoiceBalance,
+  getInvoiceCreditCapacity,
   groupPaymentRowsMatchOrder,
+  isCheckClearanceWithinInvoiceTotal,
 } from "../src/lib/payment-allocation.ts";
+import {
+  allocateCustomerCreditFIFO,
+  calculateSalesReturnCredit,
+} from "../src/lib/customer-credit.ts";
 
 const invoiceBalances = [
   { id: "invoice-a", balance: 80n },
@@ -103,6 +109,84 @@ test("invoice balance includes only confirmed cleared payments and discounts", (
   ]);
 
   assert.equal(balance, 340n);
+});
+
+test("invoice balance includes applied customer credit without allowing a negative allocation", () => {
+  const balance = calculateInvoiceBalance(
+    495n,
+    0n,
+    [
+      {
+        amount: 0n,
+        method: "LEDGER",
+        checkClearedAt: null,
+        status: "CANCELLED",
+      },
+    ],
+    5n,
+  );
+
+  assert.equal(balance, 490n);
+  assert.throws(
+    () => calculateInvoiceBalance(100n, 0n, [], -1n),
+    { message: "INVALID_CUSTOMER_CREDIT_ALLOCATION" },
+  );
+});
+
+test("pending checks reserve invoice balance so customer credit cannot settle the same amount twice", () => {
+  assert.equal(getInvoiceCreditCapacity(100n, 0n, 90n), 10n);
+  assert.equal(getInvoiceCreditCapacity(100n, 20n, 90n), 0n);
+});
+
+test("clearing an overpayment check accounts for its pending credit exactly once", () => {
+  const payment = {
+    total: 495n,
+    returnsAmount: 0n,
+    settledPaymentAmount: 0n,
+    checkAmount: 500n,
+    appliedCreditAmount: 0n,
+  };
+  assert.equal(
+    isCheckClearanceWithinInvoiceTotal({ ...payment, pendingCreditAmount: 5n }),
+    true,
+  );
+  assert.equal(
+    isCheckClearanceWithinInvoiceTotal({ ...payment, pendingCreditAmount: 0n }),
+    false,
+  );
+});
+
+test("customer credit allocation uses FIFO and never allocates more than available", () => {
+  const result = allocateCustomerCreditFIFO(
+    [
+      { id: "credit-old", availableAmount: 30n },
+      { id: "credit-new", availableAmount: 50n },
+    ],
+    60n,
+  );
+
+  assert.deepEqual(result, {
+    allocations: [
+      { creditId: "credit-old", amount: 30n },
+      { creditId: "credit-new", amount: 30n },
+    ],
+    allocatedAmount: 60n,
+    unallocatedAmount: 0n,
+  });
+
+  test("sales return offsets invoice debt before refund and carries only surplus as customer credit", () => {
+    assert.equal(calculateSalesReturnCredit(100n, 60n, 20n), 20n);
+    assert.equal(calculateSalesReturnCredit(100n, 120n, 0n), 0n);
+    assert.equal(calculateSalesReturnCredit(100n, -25n, 40n), 60n);
+    assert.throws(
+      () => calculateSalesReturnCredit(100n, 60n, 41n),
+      { message: "REFUND_EXCEEDS_COLLECTED_RETURN" },
+    );
+  });
+  assert.throws(
+    () => allocateCustomerCreditFIFO([{ id: "bad", availableAmount: -1n }], 1n),
+    { message: "INVALID_CUSTOMER_CREDIT_ALLOCATION" },
+  );
 });
 
 test("invalid negative allocations are rejected", () => {

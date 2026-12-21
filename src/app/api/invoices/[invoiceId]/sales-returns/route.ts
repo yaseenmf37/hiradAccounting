@@ -6,6 +6,13 @@ import { getCurrentUser } from "@/lib/auth";
 import { currencyInputToRial, MAX_CURRENCY_RIAL } from "@/lib/currency";
 import { prisma } from "@/lib/prisma";
 import { addInventoryStock, reconcileNegativeStockBackorders } from "@/lib/inventory";
+import {
+  calculateSalesReturnCredit,
+  createCustomerCredit,
+} from "@/lib/customer-credit";
+import {
+  calculateInvoiceBalance,
+} from "@/lib/payment-allocation";
 
 type RouteContext = { params: Promise<{ invoiceId: string }> };
 type ReturnLineInput = { invoiceItemId: string; quantity: string; unitPrice?: string };
@@ -516,6 +523,49 @@ export async function POST(request: Request, context: RouteContext) {
         throw new Error("REFUND_EXCEEDS_RETURN");
       }
 
+      const [invoicePayments, previousReturns, creditApplications] = await Promise.all([
+        tx.payment.findMany({
+          where: {
+            businessId: invoice.businessId,
+            invoiceId: invoice.id,
+            status: "CONFIRMED",
+          },
+          select: {
+            amount: true,
+            discountAmount: true,
+            method: true,
+            checkClearedAt: true,
+            status: true,
+          },
+        }),
+        tx.salesReturn.aggregate({
+          where: { businessId: invoice.businessId, invoiceId: invoice.id },
+          _sum: { total: true },
+        }),
+        tx.customerCreditApplication.aggregate({
+          where: {
+            businessId: invoice.businessId,
+            invoiceId: invoice.id,
+            status: "ACTIVE",
+          },
+          _sum: { amount: true },
+        }),
+      ]);
+      const balanceBeforeReturn = calculateInvoiceBalance(
+        invoice.total,
+        previousReturns._sum?.total ?? 0n,
+        invoicePayments,
+        creditApplications._sum?.amount ?? 0n,
+      );
+      const returnCreditAmount = calculateSalesReturnCredit(
+        total,
+        balanceBeforeReturn,
+        refundAmount,
+      );
+      if (returnCreditAmount > 0n && !invoice.contactId) {
+        throw new Error("CUSTOMER_ACCOUNT_REQUIRED_FOR_CREDIT");
+      }
+
       const returnId = randomUUID();
       const returnNumber = `${invoice.invoiceNumber}-R-${randomUUID().slice(0, 8).toUpperCase()}`;
       logStep("RETURN_CREATE_START", { requestId, returnId, returnNumber });
@@ -655,6 +705,18 @@ export async function POST(request: Request, context: RouteContext) {
         logStep("PAYMENT_CREATE_OK", { requestId, paymentId });
       }
 
+      if (returnCreditAmount > 0n) {
+        await createCustomerCredit(tx, {
+          businessId: invoice.businessId,
+          contactId: invoice.contactId!,
+          sourceKey: `${returnId}:customer-credit`,
+          sourceInvoiceId: invoice.id,
+          sourceSalesReturnId: returnId,
+          amount: returnCreditAmount,
+          available: true,
+        });
+      }
+
       logStep("TRANSACTION_COMMIT_OK", { requestId, returnId, returnNumber });
       return {
         id: returnId,
@@ -720,6 +782,14 @@ export async function POST(request: Request, context: RouteContext) {
       RETURN_PRODUCT_NOT_FOUND: { status: 404, message: "کالا پیدا نشد." },
       RETURN_AMOUNT_INVALID: { status: 409, message: "محاسبه مبلغ یا بهای تمام‌شده مرجوعی معتبر نیست." },
       REFUND_EXCEEDS_RETURN: { status: 400, message: "مبلغ بازپرداخت نمی‌تواند از مبلغ مرجوعی بیشتر باشد." },
+      REFUND_EXCEEDS_COLLECTED_RETURN: {
+        status: 409,
+        message: "مبلغ بازپرداخت از مبلغی که بابت این فاکتور دریافت شده بیشتر است.",
+      },
+      CUSTOMER_ACCOUNT_REQUIRED_FOR_CREDIT: {
+        status: 409,
+        message: "برای ثبت اعتبار حاصل از مرجوعی، فاکتور باید طرف حساب مشتری داشته باشد.",
+      },
       AMOUNT_OVERFLOW: { status: 400, message: "مبلغ از محدوده مجاز بیشتر است." },
       IDEMPOTENCY_CONFLICT: { status: 409, message: "کلید idempotency برای درخواست دیگری استفاده شده است." },
     };

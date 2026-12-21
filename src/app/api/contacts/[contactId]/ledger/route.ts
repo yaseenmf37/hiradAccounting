@@ -314,6 +314,75 @@ if (
         AND p."method" <> 'LEDGER'
         AND (p."method" <> 'CHECK' OR p."checkClearedAt" IS NOT NULL)
         AND p."discountAmount" > 0
+
+      UNION ALL
+
+      SELECT
+        CONCAT('credit:', c."id"),
+        'CUSTOMER_CREDIT'::text AS "kind",
+        COALESCE(p."checkClearedAt", p."paidAt", c."createdAt") AS "date",
+        CASE WHEN c."status" = 'PENDING'
+          THEN 'اعتبار در انتظار پاس‌شدن چک'
+          ELSE 'اعتبار حاصل از پرداخت اضافه'
+        END AS "title",
+        sourceInvoice."invoiceNumber" AS "reference",
+        'INFO'::text AS "direction",
+        c."amount" AS "amount",
+        CONCAT('وضعیت اعتبار: ', c."status") AS "description",
+        NULL::text AS "paymentMethod",
+        NULL::text AS "trackingNumber",
+        c."sourceInvoiceId" AS "invoiceId",
+        NULL::text AS "checkNumber",
+        NULL::timestamptz AS "checkIssuedAt",
+        NULL::timestamptz AS "checkDueAt",
+        NULL::text AS "payableTo",
+        NULL::text AS "destinationDetails",
+        NULL::timestamptz AS "checkClearedAt",
+        0::bigint AS "signedAmount"
+      FROM "CustomerCredit" c
+      LEFT JOIN "Payment" p
+        ON p."id" = c."sourcePaymentId" AND p."businessId" = c."businessId"
+      LEFT JOIN "Invoice" sourceInvoice
+        ON sourceInvoice."id" = c."sourceInvoiceId" AND sourceInvoice."businessId" = c."businessId"
+      WHERE c."businessId" = ${businessId}
+        AND c."contactId" = ${contactId}
+
+      UNION ALL
+
+      SELECT
+        CONCAT('credit-application:', a."id"),
+        'CUSTOMER_CREDIT_APPLICATION'::text AS "kind",
+        a."createdAt" AS "date",
+        CASE WHEN a."status" = 'ACTIVE'
+          THEN 'مصرف اعتبار مشتری'
+          ELSE 'برگشت مصرف اعتبار مشتری'
+        END AS "title",
+        destinationInvoice."invoiceNumber" AS "reference",
+        'INFO'::text AS "direction",
+        a."amount" AS "amount",
+        CASE WHEN sourceInvoice."invoiceNumber" IS NOT NULL
+          THEN CONCAT('اعتبار از فاکتور شماره ', sourceInvoice."invoiceNumber")
+          ELSE 'اعتبار حاصل از پرداخت اضافه'
+        END AS "description",
+        NULL::text AS "paymentMethod",
+        NULL::text AS "trackingNumber",
+        a."invoiceId" AS "invoiceId",
+        NULL::text AS "checkNumber",
+        NULL::timestamptz AS "checkIssuedAt",
+        NULL::timestamptz AS "checkDueAt",
+        NULL::text AS "payableTo",
+        NULL::text AS "destinationDetails",
+        NULL::timestamptz AS "checkClearedAt",
+        0::bigint AS "signedAmount"
+      FROM "CustomerCreditApplication" a
+      JOIN "CustomerCredit" c
+        ON c."id" = a."creditId" AND c."businessId" = a."businessId"
+      LEFT JOIN "Invoice" sourceInvoice
+        ON sourceInvoice."id" = c."sourceInvoiceId" AND sourceInvoice."businessId" = c."businessId"
+      LEFT JOIN "Invoice" destinationInvoice
+        ON destinationInvoice."id" = a."invoiceId" AND destinationInvoice."businessId" = a."businessId"
+      WHERE a."businessId" = ${businessId}
+        AND a."contactId" = ${contactId}
     `;
 
     const summaryQuery = Prisma.sql`
@@ -349,7 +418,14 @@ if (
 
     type LedgerRow = {
       id: string;
-      kind: "INVOICE" | "PURCHASE_RETURN" | "SALES_RETURN" | "PAYMENT" | "PAYMENT_DISCOUNT";
+      kind:
+        | "INVOICE"
+        | "PURCHASE_RETURN"
+        | "SALES_RETURN"
+        | "PAYMENT"
+        | "PAYMENT_DISCOUNT"
+        | "CUSTOMER_CREDIT"
+        | "CUSTOMER_CREDIT_APPLICATION";
       date: Date;
       title: string;
       reference: string | null;
@@ -380,6 +456,14 @@ if (
       prisma.$queryRaw<LedgerSummary[]>(summaryQuery),
       prisma.$queryRaw<LedgerRow[]>(pageQuery),
     ]);
+    const availableCredit = await prisma.customerCredit.aggregate({
+      where: {
+        businessId,
+        contactId,
+        status: { in: ["ACTIVE", "PARTIAL"] },
+      },
+      _sum: { availableAmount: true },
+    });
 
     const summary = summaryRows[0];
     if (!summary) throw new Error("LEDGER_SUMMARY_MISSING");
@@ -439,6 +523,9 @@ if (
               ? "BUSINESS_OWES_CONTACT"
               : "SETTLED",
         transactionCount: summary.transactionCount,
+      },
+      customerCredit: {
+        availableAmount: (availableCredit._sum.availableAmount ?? 0n).toString(),
       },
       entries: entriesWithBalance,
       total: summary.transactionCount,

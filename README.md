@@ -52,6 +52,10 @@ It is not a substitute for server-side authorization or device security. Install
 the service worker and open the authenticated workspace online until the
 snapshot status reports ready before going offline. The regular dashboard and
 purchase/sales invoice form use the cached products, contacts, and currency.
+The app reports browser storage usage and requests persistent storage only after
+a user explicitly chooses "محافظت از داده آفلاین". Browsers may still deny this
+request based on their storage policy; denied persistence does not stop the
+normal IndexedDB and Cache Storage features.
 New invoices are encrypted in a persistent local outbox and are explicitly
 pending—not finalized—until the server confirms them. Offline editing of existing
 records and offline entry of other financial operations are not supported.

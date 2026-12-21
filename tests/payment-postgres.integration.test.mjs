@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { after, test } from "node:test";
 import { PrismaClient } from "@prisma/client";
+import {
+  applyCustomerCreditToInvoice,
+  createCustomerCredit,
+  reverseApplicationsForInvoice,
+} from "../src/lib/customer-credit.ts";
 import { configureDevelopmentDatabaseEnvironment } from "../scripts/development-database-env.mjs";
 
 const enabled =
@@ -113,8 +118,12 @@ if (!enabled) {
         cookie,
         overpayGroup,
       );
-      assert.equal(overpay.status, 400, JSON.stringify(overpay.data));
-      assert.equal(await prisma.payment.count({ where: { paymentGroupId: overpayGroup } }), 0);
+      assert.equal(overpay.status, 201, JSON.stringify(overpay.data));
+      assert.equal(await prisma.payment.count({ where: { paymentGroupId: overpayGroup } }), 2);
+      const groupedOverpaymentCredit = await prisma.customerCredit.findFirstOrThrow({
+        where: { businessId: owner.businessId, sourcePaymentId: { in: overpay.data.payments.map((row) => row.id) } },
+      });
+      assert.equal(groupedOverpaymentCredit.amount, 1n);
 
       const rollbackFirst = await createInvoice(owner.businessId, owner.contactId, 400n);
       const rollbackSecond = await createInvoice(owner.businessId, owner.contactId, 400n);
@@ -204,7 +213,7 @@ if (!enabled) {
         cookie,
       );
       assert.equal(reportBeforeClear.response.status, 200);
-      assert.equal(BigInt(reportBeforeClear.data.summary.receipts.amount), 2500n);
+      assert.equal(BigInt(reportBeforeClear.data.summary.receipts.amount), 3101n);
       assert.equal(
         BigInt(reportBeforeClear.data.summary.receiptBreakdown.unpassedChecks),
         1200n,
@@ -227,7 +236,7 @@ if (!enabled) {
         cookie,
       );
       assert.equal(reportAfterClear.response.status, 200);
-      assert.equal(BigInt(reportAfterClear.data.summary.receipts.amount), 3700n);
+      assert.equal(BigInt(reportAfterClear.data.summary.receipts.amount), 4301n);
       assert.equal(
         BigInt(reportAfterClear.data.summary.receiptBreakdown.unpassedChecks),
         0n,
@@ -269,6 +278,292 @@ if (!enabled) {
       );
       const repeated = await request(cancelUrl, { reason: "Integration cancellation" }, cookie);
       assert.equal(repeated.status, 409);
+    });
+
+    await t.test("customer credit overpayment, FIFO use, sales return, rollback, idempotency, cancellation, and concurrency", async () => {
+      const creditContact = await prisma.contact.create({
+        data: {
+          businessId: owner.businessId,
+          name: `Credit Integration ${randomUUID()}`,
+          type: "CUSTOMER",
+        },
+      });
+      const sourceInvoice = await createInvoice(owner.businessId, creditContact.id, 1000n);
+      const paymentId = randomUUID();
+      const paymentBody = {
+        id: paymentId,
+        contactId: creditContact.id,
+        invoiceId: sourceInvoice.id,
+        type: "RECEIPT",
+        method: "CASH",
+        amount: 1250,
+      };
+      const payment = await request("/api/payments", paymentBody, cookie, paymentId);
+      assert.equal(payment.status, 201, JSON.stringify(payment.data));
+      const replay = await request("/api/payments", paymentBody, cookie, paymentId);
+      assert.equal(replay.status, 201, JSON.stringify(replay.data));
+
+      const sourceCredit = await prisma.customerCredit.findFirstOrThrow({
+        where: { businessId: owner.businessId, sourcePaymentId: paymentId },
+      });
+      assert.equal(sourceCredit.amount, 250n);
+      assert.equal(sourceCredit.availableAmount, 250n);
+      assert.equal(sourceCredit.status, "ACTIVE");
+      assert.equal(
+        await prisma.customerCredit.count({
+          where: { businessId: owner.businessId, sourcePaymentId: paymentId },
+        }),
+        1,
+        "An idempotent payment replay must not duplicate customer credit.",
+      );
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const secondCreditKey = `integration:${randomUUID()}`;
+      const secondCredit = await prisma.$transaction((tx) =>
+        createCustomerCredit(tx, {
+          businessId: owner.businessId,
+          contactId: creditContact.id,
+          sourceKey: secondCreditKey,
+          sourceInvoiceId: sourceInvoice.id,
+          amount: 150n,
+          available: true,
+        }),
+      );
+      const secondCreditReplay = await prisma.$transaction((tx) =>
+        createCustomerCredit(tx, {
+          businessId: owner.businessId,
+          contactId: creditContact.id,
+          sourceKey: secondCreditKey,
+          sourceInvoiceId: sourceInvoice.id,
+          amount: 150n,
+          available: true,
+        }),
+      );
+      assert.equal(secondCreditReplay.id, secondCredit.id);
+
+      const allocationInvoice = await createInvoice(owner.businessId, creditContact.id, 300n);
+      const appliedAmount = await prisma.$transaction((tx) =>
+        applyCustomerCreditToInvoice(tx, {
+          businessId: owner.businessId,
+          contactId: creditContact.id,
+          invoiceId: allocationInvoice.id,
+          maximumAmount: 300n,
+        }),
+      );
+      assert.equal(appliedAmount, 300n);
+      const allocatedCredits = await prisma.customerCredit.findMany({
+        where: { businessId: owner.businessId, id: { in: [sourceCredit.id, secondCredit.id] } },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      });
+      assert.deepEqual(
+        allocatedCredits.map((credit) => [credit.status, credit.availableAmount]),
+        [["USED", 0n], ["PARTIAL", 100n]],
+        "FIFO must consume the older source credit before the later credit.",
+      );
+      const applications = await prisma.customerCreditApplication.findMany({
+        where: { businessId: owner.businessId, invoiceId: allocationInvoice.id, status: "ACTIVE" },
+      });
+      assert.deepEqual(
+        applications.map((application) => application.amount).sort((a, b) => Number(a - b)),
+        [50n, 250n],
+      );
+
+      await prisma.$transaction((tx) =>
+        reverseApplicationsForInvoice(
+          tx,
+          owner.businessId,
+          allocationInvoice.id,
+          "isolated integration reversal",
+        ),
+      );
+      await prisma.$transaction((tx) =>
+        reverseApplicationsForInvoice(
+          tx,
+          owner.businessId,
+          allocationInvoice.id,
+          "idempotent integration reversal",
+        ),
+      );
+      const restoredCredits = await prisma.customerCredit.findMany({
+        where: { businessId: owner.businessId, id: { in: [sourceCredit.id, secondCredit.id] } },
+      });
+      assert.equal(
+        restoredCredits.reduce((sum, credit) => sum + credit.availableAmount, 0n),
+        400n,
+        "Reversing invoice applications restores the source credit exactly once.",
+      );
+
+      const rollbackKey = `integration:${randomUUID()}`;
+      await assert.rejects(
+        prisma.$transaction(async (tx) => {
+          await createCustomerCredit(tx, {
+            businessId: owner.businessId,
+            contactId: creditContact.id,
+            sourceKey: rollbackKey,
+            sourceInvoiceId: sourceInvoice.id,
+            amount: 75n,
+            available: true,
+          });
+          throw new Error("INTENTIONAL_CREDIT_ROLLBACK");
+        }),
+        /INTENTIONAL_CREDIT_ROLLBACK/,
+      );
+      assert.equal(
+        await prisma.customerCredit.count({
+          where: { businessId: owner.businessId, sourceKey: rollbackKey },
+        }),
+        0,
+        "A failed transaction must leave no partially created credit.",
+      );
+
+      const concurrentCreditKey = `integration:${randomUUID()}`;
+      const concurrentContact = await prisma.contact.create({
+        data: {
+          businessId: owner.businessId,
+          name: `Concurrent Credit ${randomUUID()}`,
+          type: "CUSTOMER",
+        },
+      });
+      const concurrentSourceInvoice = await createInvoice(
+        owner.businessId,
+        concurrentContact.id,
+        100n,
+      );
+      const concurrentCredit = await prisma.$transaction((tx) =>
+        createCustomerCredit(tx, {
+          businessId: owner.businessId,
+          contactId: concurrentContact.id,
+          sourceKey: concurrentCreditKey,
+          sourceInvoiceId: concurrentSourceInvoice.id,
+          amount: 100n,
+          available: true,
+        }),
+      );
+      const concurrentInvoices = [
+        await createInvoice(owner.businessId, concurrentContact.id, 100n),
+        await createInvoice(owner.businessId, concurrentContact.id, 100n),
+      ];
+      const concurrentAllocations = await Promise.allSettled(
+        concurrentInvoices.map((invoice) =>
+          prisma.$transaction((tx) =>
+            applyCustomerCreditToInvoice(tx, {
+              businessId: owner.businessId,
+              contactId: concurrentContact.id,
+              invoiceId: invoice.id,
+              maximumAmount: 80n,
+            }),
+          ),
+        ),
+      );
+      assert.ok(
+        concurrentAllocations.every(
+          (result) => result.status === "fulfilled" || result.reason?.code === "P2034",
+        ),
+        "Concurrent allocation may serialize or report a retryable serialization conflict.",
+      );
+      const concurrentCreditAfter = await prisma.customerCredit.findUniqueOrThrow({
+        where: { id: concurrentCredit.id },
+      });
+      const concurrentApplied = await prisma.customerCreditApplication.aggregate({
+        where: { businessId: owner.businessId, creditId: concurrentCredit.id, status: "ACTIVE" },
+        _sum: { amount: true },
+      });
+      assert.equal(
+        concurrentCreditAfter.availableAmount + (concurrentApplied._sum.amount ?? 0n),
+        100n,
+        "Concurrent transactions must not duplicate or overconsume credit.",
+      );
+      assert.ok(concurrentCreditAfter.availableAmount >= 0n);
+
+      const returnInvoice = await createInvoice(owner.businessId, creditContact.id, 1000n);
+      const returnProduct = await prisma.product.create({
+        data: {
+          businessId: owner.businessId,
+          name: `Return Integration ${randomUUID()}`,
+        },
+      });
+      const returnItem = await prisma.invoiceItem.create({
+        data: {
+          invoiceId: returnInvoice.id,
+          productId: returnProduct.id,
+          quantity: "1",
+          unitPrice: 1000n,
+          total: 1000n,
+          costOfGoodsSold: 500n,
+          costedQuantity: "1",
+        },
+      });
+      const returnPaymentId = randomUUID();
+      const returnPayment = await request(
+        "/api/payments",
+        {
+          id: returnPaymentId,
+          contactId: creditContact.id,
+          invoiceId: returnInvoice.id,
+          type: "RECEIPT",
+          method: "CASH",
+          amount: 1000,
+        },
+        cookie,
+        returnPaymentId,
+      );
+      assert.equal(returnPayment.status, 201, JSON.stringify(returnPayment.data));
+      const returnKey = randomUUID();
+      const returnBody = {
+        items: [{ invoiceItemId: returnItem.id, quantity: "1" }],
+        refundAmount: "0",
+        idempotencyKey: returnKey,
+      };
+      const salesReturn = await request(
+        `/api/invoices/${returnInvoice.id}/sales-returns`,
+        returnBody,
+        cookie,
+        returnKey,
+      );
+      assert.equal(salesReturn.status, 201, JSON.stringify(salesReturn.data));
+      const returnCredit = await prisma.customerCredit.findFirstOrThrow({
+        where: {
+          businessId: owner.businessId,
+          sourceSalesReturnId: salesReturn.data.salesReturn.id,
+        },
+      });
+      assert.equal(returnCredit.amount, 1000n);
+      assert.equal(returnCredit.availableAmount, 1000n);
+      const repeatedReturn = await request(
+        `/api/invoices/${returnInvoice.id}/sales-returns`,
+        returnBody,
+        cookie,
+        returnKey,
+      );
+      assert.ok([200, 201].includes(repeatedReturn.status));
+      assert.equal(
+        await prisma.customerCredit.count({
+          where: {
+            businessId: owner.businessId,
+            sourceSalesReturnId: salesReturn.data.salesReturn.id,
+          },
+        }),
+        1,
+        "An idempotent sales-return replay must not duplicate customer credit.",
+      );
+
+      const cancelled = await request(
+        `/api/payments/${paymentId}/cancel`,
+        { reason: "Isolated credit cancellation" },
+        cookie,
+      );
+      assert.equal(cancelled.status, 200, JSON.stringify(cancelled.data));
+      const reversedSourceCredit = await prisma.customerCredit.findUniqueOrThrow({
+        where: { id: sourceCredit.id },
+      });
+      assert.equal(reversedSourceCredit.status, "REVERSED");
+      assert.equal(reversedSourceCredit.availableAmount, 0n);
+      assert.equal(
+        (await prisma.customerCredit.findUniqueOrThrow({ where: { id: secondCredit.id } }))
+          .availableAmount,
+        150n,
+        "Cancelling one source payment must not affect unrelated customer credit.",
+      );
     });
 
     await t.test("single-payment idempotency, concurrent overpayment protection, and authorization", async () => {

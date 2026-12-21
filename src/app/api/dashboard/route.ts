@@ -182,6 +182,10 @@ export async function GET() {
           },
           salesReturns: { select: { total: true } },
           purchaseReturns: { select: { total: true } },
+          creditApplications: {
+            where: { status: "ACTIVE" },
+            select: { amount: true },
+          },
         },
         orderBy: { invoiceDate: "desc" },
         take: 5,
@@ -275,6 +279,10 @@ const previousPurchases =
       const returnsAmount =
         invoice.salesReturns.reduce((sum, item) => sum + item.total, 0n) +
         invoice.purchaseReturns.reduce((sum, item) => sum + item.total, 0n);
+      const creditAppliedAmount = invoice.creditApplications.reduce(
+        (sum, application) => sum + application.amount,
+        0n,
+      );
       const netAmount = invoice.total - returnsAmount;
 
       let paymentStatus = "UNPAID";
@@ -283,9 +291,9 @@ const previousPurchases =
         paymentStatus = "DRAFT";
       } else if (invoice.status === "CANCELLED") {
         paymentStatus = "CANCELLED";
-      } else if (paidAmount >= netAmount) {
+      } else if (paidAmount + creditAppliedAmount >= netAmount) {
         paymentStatus = "PAID";
-      } else if (paidAmount > 0n) {
+      } else if (paidAmount + creditAppliedAmount > 0n) {
         paymentStatus = "PARTIAL";
       }
 
@@ -295,6 +303,7 @@ const previousPurchases =
         type: invoice.type,
         status: paymentStatus,
         amount: invoice.total.toString(),
+        creditAppliedAmount: creditAppliedAmount.toString(),
         contactName: invoice.contact?.name ?? "بدون طرف حساب",
         date: invoice.invoiceDate.toISOString(),
       };

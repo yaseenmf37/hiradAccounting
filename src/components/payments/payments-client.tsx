@@ -1,7 +1,14 @@
 
 "use client";
 
-import { Fragment, useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -19,7 +26,7 @@ import {
   CheckCircle2,
 } from "lucide-react";
 
-import DatePicker from "react-multi-date-picker";
+import DatePicker, { type DatePickerRef } from "react-multi-date-picker";
 import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
 import DateObject from "react-date-object";
@@ -245,6 +252,10 @@ export default function PaymentsClient({
   const [success, setSuccess] = useState("");
   const [checkClearingId, setCheckClearingId] = useState<string | null>(null);
   const [checkClearDate, setCheckClearDate] = useState("");
+  const checkClearedDatePickerRef = useRef<DatePickerRef | null>(null);
+  const transactionDatePickerRef = useRef<DatePickerRef | null>(null);
+  const checkClearedDatePickerContainerRef = useRef<HTMLDivElement | null>(null);
+  const transactionDatePickerContainerRef = useRef<HTMLDivElement | null>(null);
   const [totalCount, setTotalCount] = useState(0);
   const [serverStats, setServerStats] = useState({
     receipts: "0",
@@ -263,6 +274,33 @@ export default function PaymentsClient({
   const debouncedInvoiceSearch = useDebouncedValue(invoiceSearch);
   const paging = useCursorPage();
   const { cursor, setNextCursor } = paging;
+
+  useEffect(() => {
+    if (!modalOpen) return;
+
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element) || target.closest(".rmdp-wrapper")) return;
+      if (!checkClearedDatePickerContainerRef.current?.contains(target)) {
+        checkClearedDatePickerRef.current?.closeCalendar();
+      }
+      if (!transactionDatePickerContainerRef.current?.contains(target)) {
+        transactionDatePickerRef.current?.closeCalendar();
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      checkClearedDatePickerRef.current?.closeCalendar();
+      transactionDatePickerRef.current?.closeCalendar();
+    };
+
+    document.addEventListener("pointerdown", closeOnOutsidePointer);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsidePointer);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [modalOpen]);
 
   useEffect(() => {
     if (
@@ -900,6 +938,10 @@ export default function PaymentsClient({
   }
 
   async function cancelPayment(payment: Payment) {
+    if (!navigator.onLine) {
+      setError("لغو پرداخت در حالت آفلاین قابل انجام نیست؛ این عملیات فقط آنلاین مجاز است.");
+      return;
+    }
     if (payment.status !== "CONFIRMED") return;
     const groupPayments = payment.groupPayments ?? [payment];
     const amount = groupPayments.reduce(
@@ -944,6 +986,10 @@ export default function PaymentsClient({
   }
 
   async function markCheckCleared(payment: Payment) {
+    if (!navigator.onLine) {
+      setError("ثبت پاس‌شدن چک در حالت آفلاین قابل انجام نیست؛ این وضعیت فقط آنلاین به‌روز می‌شود.");
+      return;
+    }
     if (!checkClearDate) return;
 
     setError("");
@@ -1731,16 +1777,22 @@ export default function PaymentsClient({
                   <input maxLength={150} value={form.payableTo} onChange={(event) => updateForm("payableTo", event.target.value)} className={inputClass} />
                 </Field>
                 <Field label="تاریخ واقعی پاس‌شدن (در صورت پاس‌شدن)">
-                  <DatePicker
-                    value={form.checkClearedAt ? toInvoiceDateObject(form.checkClearedAt) : ""}
-                    onChange={(date) => updateForm("checkClearedAt", date ? invoiceDateToDay(date as DateObject) : "")}
-                    minDate={form.checkIssuedAt ? toInvoiceDateObject(form.checkIssuedAt) : undefined}
-                    calendar={persian}
-                    locale={persian_fa}
-                    calendarPosition="bottom-right"
-                    format="YYYY/MM/DD"
-                    inputClass={inputClass}
-                  />
+                  <div ref={checkClearedDatePickerContainerRef}>
+                    <DatePicker
+                      ref={checkClearedDatePickerRef}
+                      value={form.checkClearedAt ? toInvoiceDateObject(form.checkClearedAt) : ""}
+                      onChange={(date) => {
+                        updateForm("checkClearedAt", date ? invoiceDateToDay(date as DateObject) : "");
+                        checkClearedDatePickerRef.current?.closeCalendar();
+                      }}
+                      minDate={form.checkIssuedAt ? toInvoiceDateObject(form.checkIssuedAt) : undefined}
+                      calendar={persian}
+                      locale={persian_fa}
+                      calendarPosition="bottom-right"
+                      format="YYYY/MM/DD"
+                      inputClass={inputClass}
+                    />
+                  </div>
                 </Field>
               </>
             )}
@@ -1751,52 +1803,59 @@ export default function PaymentsClient({
             )}
 
             <Field label="تاریخ تراکنش">
-              <DatePicker
-                value={
-                  form.paidAt
-                    ? new DateObject({
-                        date: new Date(form.paidAt),
-                        calendar: persian,
-                        locale: persian_fa,
-                      })
-                    : new DateObject({
-                        calendar: persian,
-                        locale: persian_fa,
-                      })
-                }
-                onChange={(date) => {
-                  if (!date) return;
+              <div ref={transactionDatePickerContainerRef}>
+                <DatePicker
+                  ref={transactionDatePickerRef}
+                  value={
+                    form.paidAt
+                      ? new DateObject({
+                          date: new Date(form.paidAt),
+                          calendar: persian,
+                          locale: persian_fa,
+                        })
+                      : new DateObject({
+                          calendar: persian,
+                          locale: persian_fa,
+                        })
+                  }
+                  onChange={(date) => {
+                    if (!date) {
+                      transactionDatePickerRef.current?.closeCalendar();
+                      return;
+                    }
 
-                  const selectedDate = date.toDate();
-                  const currentDate = form.paidAt
-                    ? new Date(form.paidAt)
-                    : new Date();
+                    const selectedDate = date.toDate();
+                    const currentDate = form.paidAt
+                      ? new Date(form.paidAt)
+                      : new Date();
 
-                  selectedDate.setHours(
-                    currentDate.getHours(),
-                    currentDate.getMinutes(),
-                    0,
-                    0,
-                  );
+                    selectedDate.setHours(
+                      currentDate.getHours(),
+                      currentDate.getMinutes(),
+                      0,
+                      0,
+                    );
 
-                  updateForm(
-                    "paidAt",
-                    `${selectedDate.getFullYear()}-${String(
-                      selectedDate.getMonth() + 1,
-                    ).padStart(2, "0")}-${String(selectedDate.getDate()).padStart(
-                      2,
-                      "0",
-                    )}T${String(selectedDate.getHours()).padStart(2, "0")}:${String(
-                      selectedDate.getMinutes(),
-                    ).padStart(2, "0")}`,
-                  );
-                }}
-                calendar={persian}
-                locale={persian_fa}
-                calendarPosition="bottom-right"
-                format="YYYY/MM/DD"
-                inputClass={inputClass}
-              />
+                    updateForm(
+                      "paidAt",
+                      `${selectedDate.getFullYear()}-${String(
+                        selectedDate.getMonth() + 1,
+                      ).padStart(2, "0")}-${String(selectedDate.getDate()).padStart(
+                        2,
+                        "0",
+                      )}T${String(selectedDate.getHours()).padStart(2, "0")}:${String(
+                        selectedDate.getMinutes(),
+                      ).padStart(2, "0")}`,
+                    );
+                    transactionDatePickerRef.current?.closeCalendar();
+                  }}
+                  calendar={persian}
+                  locale={persian_fa}
+                  calendarPosition="bottom-right"
+                  format="YYYY/MM/DD"
+                  inputClass={inputClass}
+                />
+              </div>
             </Field>
 
             <Field label="توضیحات">

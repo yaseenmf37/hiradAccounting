@@ -440,6 +440,10 @@ export default function InventoryClient({
 
   async function applyBulkPriceIncrease() {
     if (!bulkPricePreview.length) return;
+    if (!navigator.onLine) {
+      setError("اصلاح گروهی قیمت در حالت آفلاین مجاز نیست.");
+      return;
+    }
     setSaving(true);
     setError("");
     try {
@@ -471,6 +475,10 @@ export default function InventoryClient({
 
   async function submitProduct(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!navigator.onLine) {
+      setError("ثبت یا ویرایش کالا در حالت آفلاین مجاز نیست؛ فقط اطلاعات ذخیره‌شده قابل مشاهده است.");
+      return;
+    }
     setSaving(true);
     setError("");
     setSuccess("");
