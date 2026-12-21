@@ -30,7 +30,16 @@ export async function generateOfflineAssetManifest(projectDirectory = process.cw
     throw new Error("Next.js build ID is invalid.");
   }
 
-  const staticFiles = await collectFiles(staticDirectory);
+  const staticFiles = (await collectFiles(staticDirectory)).filter((file) => {
+    const normalized = file.split(path.sep).join("/");
+    return (
+      (normalized.startsWith("chunks/") || normalized.startsWith("media/")) &&
+      normalized !== "offline-assets.json" &&
+      !normalized.endsWith("/_buildManifest.js") &&
+      !normalized.endsWith("/_clientMiddlewareManifest.js") &&
+      !normalized.endsWith("/_ssgManifest.js")
+    );
+  });
   const publicFiles = (await collectFiles(publicDirectory)).filter(
     (file) => {
       const normalized = file.split(path.sep).join("/");
