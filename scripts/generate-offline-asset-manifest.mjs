@@ -32,7 +32,10 @@ export async function generateOfflineAssetManifest(projectDirectory = process.cw
 
   const staticFiles = await collectFiles(staticDirectory);
   const publicFiles = (await collectFiles(publicDirectory)).filter(
-    (file) => file.split(path.sep).join("/") !== "sw.js"
+    (file) => {
+      const normalized = file.split(path.sep).join("/");
+      return normalized !== "sw.js" && normalized !== "offline-assets.json";
+    }
   );
   const assets = [
     ...staticFiles
@@ -45,7 +48,24 @@ export async function generateOfflineAssetManifest(projectDirectory = process.cw
     throw new Error("No offline assets were found in the completed Next.js build.");
   }
 
-  const manifestPath = path.join(staticDirectory, "offline-assets.json");
+  for (const asset of assets) {
+    const assetPath = asset.startsWith("/_next/static/")
+      ? path.join(
+          staticDirectory,
+          asset.slice("/_next/static/".length).split("/").join(path.sep),
+        )
+      : path.join(
+          publicDirectory,
+          asset.slice(1).split("/").join(path.sep),
+        );
+    try {
+      await readFile(assetPath);
+    } catch (error) {
+      throw new Error(`Offline manifest asset is missing: ${asset}`, { cause: error });
+    }
+  }
+
+  const manifestPath = path.join(publicDirectory, "offline-assets.json");
   await writeFile(
     manifestPath,
     `${JSON.stringify({ buildId, assets })}\n`,

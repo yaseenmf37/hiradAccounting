@@ -1,5 +1,5 @@
-const STATIC_CACHE = "hirad-static-v4";
-const OFFLINE_CACHE = "hirad-offline-v4";
+const STATIC_CACHE = "hirad-static-v5";
+const OFFLINE_CACHE = "hirad-offline-v5";
 const OFFLINE_PAGE = "/offline.html";
 const OFFLINE_WORKSPACE = "/offline-workspace";
 
@@ -49,11 +49,13 @@ async function cacheOfflineShell() {
     throw new Error(`Offline workspace returned ${response.status}`);
   }
 
-  const manifestResponse = await fetch("/_next/static/offline-assets.json", {
+  const manifestResponse = await fetch("/offline-assets.json", {
     cache: "no-store",
   });
   if (!manifestResponse.ok) {
-    throw new Error(`Offline asset manifest returned ${manifestResponse.status}`);
+    throw new Error(
+      `Offline asset manifest returned ${manifestResponse.status} for /offline-assets.json`
+    );
   }
   const manifest = await manifestResponse.json();
   if (
@@ -130,8 +132,17 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (url.pathname === "/_next/static/offline-assets.json") {
-    event.respondWith(fetch(request, { cache: "no-store" }));
+  if (url.pathname === "/offline-assets.json") {
+    event.respondWith(
+      fetch(request, { cache: "no-store" }).then((response) => {
+        if (!response.ok) {
+          throw new Error(
+            `Offline asset manifest returned ${response.status} for /offline-assets.json`
+          );
+        }
+        return response;
+      })
+    );
     return;
   }
 

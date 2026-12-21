@@ -22,6 +22,10 @@ test("offline asset manifest includes build assets and public files but not the 
     );
     await writeFile(path.join(projectDirectory, "public", "icon-192.png"), "icon");
     await writeFile(path.join(projectDirectory, "public", "sw.js"), "worker");
+    await writeFile(
+      path.join(projectDirectory, "public", "offline-assets.json"),
+      JSON.stringify({ buildId: "stale-build", assets: ["/stale.js"] }),
+    );
 
     const result = await generateOfflineAssetManifest(projectDirectory);
     const manifest = JSON.parse(
@@ -34,6 +38,10 @@ test("offline asset manifest includes build assets and public files but not the 
       "/icon-192.png",
     ]);
     assert.equal(result.assetCount, 2);
+    assert.equal(
+      result.manifestPath,
+      path.join(projectDirectory, "public", "offline-assets.json"),
+    );
   } finally {
     await rm(projectDirectory, { recursive: true, force: true });
   }
@@ -48,6 +56,19 @@ test("service worker navigation fallback serves the workspace shell without a re
   assert.match(serviceWorker, /const offlineWorkspace = await offlineCache\.match\(OFFLINE_WORKSPACE\)/);
   assert.match(serviceWorker, /if \(offlineWorkspace\) return offlineWorkspace;/);
   assert.doesNotMatch(serviceWorker, /Response\.redirect/);
+});
+
+test("service worker fetches the public offline manifest and uses versioned caches", async () => {
+  const serviceWorker = await readFile(
+    new URL("../public/sw.js", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(serviceWorker, /fetch\("\/offline-assets\.json"/);
+  assert.match(serviceWorker, /Offline asset manifest returned \$\{manifestResponse\.status\} for \/offline-assets\.json/);
+  assert.match(serviceWorker, /const STATIC_CACHE = "hirad-static-v5"/);
+  assert.match(serviceWorker, /const OFFLINE_CACHE = "hirad-offline-v5"/);
+  assert.doesNotMatch(serviceWorker, /\/_next\/static\/offline-assets\.json/);
 });
 
 test("persistent storage uses a guarded user-triggered request", async () => {
