@@ -52,6 +52,50 @@ const invoices = Array.from({ length: 51 }, (_, index) => ({
   balanceDue: index % 2 === 0 ? "10" : "0",
   paymentMethods: [],
 })).reverse();
+const reportMonth = "2026-03";
+const reportProduct = {
+  month: reportMonth,
+  productId: "product-report-1",
+  productName: "کالای آزمایشی",
+  quantitySold: "2",
+  sales: "100",
+  discount: "0",
+  returns: "0",
+  costOfGoodsSold: "40",
+  grossProfit: "60",
+  uncostedSales: "0",
+};
+const reviewProduct = {
+  id: "product-review-1",
+  name: "کالای نیازمند بررسی",
+  sku: "REV-1",
+  barcode: null,
+  unit: "عدد",
+  purchasePrice: "10",
+  salePrice: "20",
+  averageCost: "10",
+  inventoryValue: "5",
+  stock: "1",
+  minStock: "3",
+  isActive: true,
+  categoryId: null,
+  category: null,
+};
+const returnRecord = {
+  id: "return-1",
+  type: "SALE",
+  returnNumber: "SR-1",
+  invoiceId: "invoice-000",
+  invoiceNumber: "INV-0",
+  contactName: "مشتری آزمایشی",
+  contactId: "contact-1",
+  createdAt: "2026-03-10T12:00:00.000Z",
+  total: "20",
+  description: null,
+  itemCount: 1,
+  items: [],
+  payments: [],
+};
 
 let failLedgerRequest = false;
 let networkAvailable = true;
@@ -135,14 +179,51 @@ browserWindow.fetch = async (input) => {
     return Response.json({ revisions: [] });
   }
   if (url.pathname === "/api/products/needs-review") {
-    return Response.json({ lowStock: [], backorders: [] });
+    return Response.json({
+      lowStock: [{
+        product: reviewProduct,
+        shortage: "2",
+        reason: "موجودی کمتر یا مساوی حداقل موجودی است.",
+      }],
+      backorderGroups: [],
+      counts: {
+        lowStockActive: 1,
+        lowStockArchived: 0,
+        backorderActive: 0,
+        backorderArchived: 0,
+        needsReviewActive: 1,
+      },
+    });
   }
   if (url.pathname === "/api/returns") {
-    return Response.json({ returns: [], nextCursor: null });
+    return Response.json({ returns: [returnRecord], nextCursor: null });
+  }
+  if (url.pathname === "/api/returns/return-1") {
+    return Response.json({
+      return: {
+        ...returnRecord,
+        items: [{
+          id: "return-item-1",
+          productId: "product-review-1",
+          productName: "کالای نیازمند بررسی",
+          productSku: "REV-1",
+          productUnit: "عدد",
+          quantity: "1",
+          amount: "20",
+          unitPrice: "20",
+        }],
+        payments: [],
+      },
+    });
   }
   if (url.pathname === "/api/dashboard") return Response.json({});
   if (url.pathname === "/api/reports") {
-    return Response.json({ monthlyPerformance: [] });
+    if (url.searchParams.has("from") && url.searchParams.has("to")) {
+      return Response.json({ productPerformance: [reportProduct] });
+    }
+    return Response.json({
+      monthlyPerformance: [{ month: reportMonth }],
+    });
   }
   throw new Error(`Unexpected bootstrap request: ${url.pathname}${url.search}`);
 };
@@ -241,6 +322,23 @@ test("multi-page ledger snapshot activates atomically and survives an interrupte
     const snapshotResponse = await browserWindow.fetch(url);
     assert.equal(snapshotResponse.headers.get("X-Hirad-Offline-Cache"), "snapshot");
   }
+  const offlineNeedsReview = await browserWindow.fetch("/api/products/needs-review");
+  assert.equal((await offlineNeedsReview.json()).lowStock[0].product.id, "product-review-1");
+  const offlineReturnDetail = await browserWindow.fetch(
+    "/api/returns/return-1?type=SALE",
+  );
+  assert.equal((await offlineReturnDetail.json()).return.id, "return-1");
+  const reportParams = new URLSearchParams({
+    from: "2026-03-01T00:00:00.000Z",
+    to: "2026-03-31T23:59:59.999Z",
+  });
+  const offlineReportDetail = await browserWindow.fetch(
+    `/api/reports?${reportParams.toString()}`,
+  );
+  assert.equal(
+    (await offlineReportDetail.json()).productPerformance[0].productId,
+    "product-report-1",
+  );
   await assert.rejects(
     browserWindow.fetch(
       "/api/reports?from=2025-01-01T00%3A00%3A00.000Z&to=2025-01-31T23%3A59%3A59.999Z",

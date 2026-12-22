@@ -2501,12 +2501,34 @@ async function performWorkspaceBootstrap(account: string) {
       );
     }
     const needsReviewResult: unknown = await needsReviewResponse.json();
+    const needsReviewData =
+      needsReviewResult &&
+      typeof needsReviewResult === "object" &&
+      !Array.isArray(needsReviewResult)
+        ? needsReviewResult as Record<string, unknown>
+        : null;
+    const needsReviewCounts =
+      needsReviewData?.counts &&
+      typeof needsReviewData.counts === "object" &&
+      !Array.isArray(needsReviewData.counts)
+        ? needsReviewData.counts as Record<string, unknown>
+        : null;
     if (
-      !needsReviewResult ||
-      typeof needsReviewResult !== "object" ||
-      Array.isArray(needsReviewResult) ||
-      !Array.isArray((needsReviewResult as Record<string, unknown>).lowStock) ||
-      !Array.isArray((needsReviewResult as Record<string, unknown>).backorders)
+      !needsReviewData ||
+      !Array.isArray(needsReviewData.lowStock) ||
+      !Array.isArray(needsReviewData.backorderGroups) ||
+      !needsReviewCounts ||
+      ![
+        "lowStockActive",
+        "lowStockArchived",
+        "backorderActive",
+        "backorderArchived",
+        "needsReviewActive",
+      ].every((key) =>
+        typeof needsReviewCounts[key] === "number" &&
+        Number.isSafeInteger(needsReviewCounts[key]) &&
+        (needsReviewCounts[key] as number) >= 0
+      )
     ) {
       throw new Error("Invalid offline bootstrap response from /api/products/needs-review");
     }
@@ -2578,13 +2600,20 @@ async function performWorkspaceBootstrap(account: string) {
         throw new Error(`Offline bootstrap failed for ${requestUrl}: ${response.status}`);
       }
       const result: unknown = await response.json();
+      const returnDetail =
+        result &&
+        typeof result === "object" &&
+        !Array.isArray(result)
+          ? (result as Record<string, unknown>).return
+          : null;
       if (
-        !result ||
-        typeof result !== "object" ||
-        Array.isArray(result) ||
-        !((result as Record<string, unknown>).return) ||
-        typeof ((result as Record<string, unknown>).return as
-          { id?: unknown }).id !== "string"
+        !returnDetail ||
+        typeof returnDetail !== "object" ||
+        Array.isArray(returnDetail) ||
+        (returnDetail as { id?: unknown }).id !== returnId ||
+        (returnDetail as { type?: unknown }).type !== returnRecord.type ||
+        !Array.isArray((returnDetail as { items?: unknown }).items) ||
+        !Array.isArray((returnDetail as { payments?: unknown }).payments)
       ) {
         throw new Error(`Invalid offline return detail response from ${requestUrl}`);
       }

@@ -102,7 +102,17 @@ const networkFetch = async (input, init = {}) => {
     return Response.json({ product: { id: "cached-product", name: "Cached product" } });
   }
   if (url.pathname === "/api/products/needs-review") {
-    return Response.json({ lowStock: [], backorders: [] });
+    return Response.json({
+      lowStock: [],
+      backorderGroups: [],
+      counts: {
+        lowStockActive: 0,
+        lowStockArchived: 0,
+        backorderActive: 0,
+        backorderArchived: 0,
+        needsReviewActive: 0,
+      },
+    });
   }
   if (url.pathname === "/api/returns") {
     return Response.json({ returns: [], nextCursor: null, hasNextPage: false });
