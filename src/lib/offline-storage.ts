@@ -2206,7 +2206,8 @@ async function performWorkspaceBootstrap(account: string) {
       }
     }
 
-    for (const productId of productIds) {
+    const fetchedProductDetails = new Set<string>();
+    const fetchProductDetails = async (productId: string) => {
       if (!isOfflineWorkspaceUnlocked(account)) return;
       const detailUrl = `/api/products/${encodeURIComponent(productId)}`;
       const detailResponse = await bootstrapFetch(detailUrl, { cache: "no-store" });
@@ -2216,11 +2217,17 @@ async function performWorkspaceBootstrap(account: string) {
         throw new Error(`Offline bootstrap failed for ${detailUrl}: ${detailResponse.status}`);
       }
       const detailResult: unknown = await detailResponse.json();
+      const product =
+        detailResult &&
+        typeof detailResult === "object" &&
+        !Array.isArray(detailResult)
+          ? (detailResult as Record<string, unknown>).product
+          : null;
       if (
-        !detailResult ||
-        typeof detailResult !== "object" ||
-        Array.isArray(detailResult) ||
-        typeof (detailResult as Record<string, unknown>).product !== "object"
+        !product ||
+        typeof product !== "object" ||
+        Array.isArray(product) ||
+        (product as { id?: unknown }).id !== productId
       ) {
         throw new Error(`Invalid offline product detail response from ${detailUrl}`);
       }
@@ -2241,6 +2248,12 @@ async function performWorkspaceBootstrap(account: string) {
       ) {
         throw new Error(`Invalid offline bootstrap response from ${requestUrl}`);
       }
+      fetchedProductDetails.add(productId);
+    };
+
+    for (const productId of productIds) {
+      await fetchProductDetails(productId);
+      if (!isOfflineWorkspaceUnlocked(account)) return;
     }
 
     for (const invoiceId of invoiceIds) {
@@ -2531,6 +2544,31 @@ async function performWorkspaceBootstrap(account: string) {
       )
     ) {
       throw new Error("Invalid offline bootstrap response from /api/products/needs-review");
+    }
+
+    for (const entry of [
+      ...needsReviewData.lowStock,
+      ...needsReviewData.backorderGroups,
+    ]) {
+      const product =
+        entry &&
+        typeof entry === "object" &&
+        !Array.isArray(entry)
+          ? (entry as Record<string, unknown>).product
+          : null;
+      const productId =
+        product &&
+        typeof product === "object" &&
+        !Array.isArray(product)
+          ? (product as { id?: unknown }).id
+          : null;
+      if (typeof productId !== "string" || !productId) {
+        throw new Error("Invalid product reference in /api/products/needs-review");
+      }
+      if (!fetchedProductDetails.has(productId)) {
+        await fetchProductDetails(productId);
+        if (!isOfflineWorkspaceUnlocked(account)) return;
+      }
     }
 
     let returnCursor: string | null = null;

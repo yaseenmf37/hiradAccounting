@@ -123,6 +123,20 @@ browserWindow.fetch = async (input) => {
   if (url.pathname === "/api/products") {
     return Response.json({ products: [], nextCursor: null });
   }
+  if (url.pathname === "/api/products/product-review-1") {
+    return Response.json({ product: reviewProduct });
+  }
+  if (url.pathname === "/api/products/product-review-1/movements") {
+    return Response.json({
+      movements: [{
+        id: "movement-review-1",
+        type: "ADJUSTMENT",
+        quantity: "1",
+        createdAt: "2026-03-10T12:00:00.000Z",
+        note: "تست آفلاین",
+      }],
+    });
+  }
   if (url.pathname === "/api/invoices") {
     return Response.json({ invoices: [], nextCursor: null });
   }
@@ -324,6 +338,13 @@ test("multi-page ledger snapshot activates atomically and survives an interrupte
   }
   const offlineNeedsReview = await browserWindow.fetch("/api/products/needs-review");
   assert.equal((await offlineNeedsReview.json()).lowStock[0].product.id, "product-review-1");
+  const offlineProductMovements = await browserWindow.fetch(
+    "/api/products/product-review-1/movements",
+  );
+  assert.equal(
+    (await offlineProductMovements.json()).movements[0].id,
+    "movement-review-1",
+  );
   const offlineReturnDetail = await browserWindow.fetch(
     "/api/returns/return-1?type=SALE",
   );
