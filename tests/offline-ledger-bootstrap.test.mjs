@@ -100,12 +100,25 @@ const returnRecord = {
 let failLedgerRequest = false;
 let networkAvailable = true;
 let categoryName = "previous";
+let lockDuringBootstrapPath = null;
+let stallBootstrapRequestPath = null;
 browserWindow.fetch = async (input) => {
   if (!networkAvailable) throw new TypeError("Failed to fetch");
   const url = new URL(
     input instanceof Request ? input.url : String(input),
     browserWindow.location.href,
   );
+  if (lockDuringBootstrapPath === url.pathname) {
+    lockDuringBootstrapPath = null;
+    storage.lockOfflineWorkspace(
+      "ledger-bootstrap-test-user",
+      "ledger-bootstrap-test-business",
+    );
+  }
+  if (stallBootstrapRequestPath === url.pathname) {
+    stallBootstrapRequestPath = null;
+    return new Promise(() => {});
+  }
   if (failLedgerRequest && url.pathname === "/api/contacts/contact-1/ledger") {
     failLedgerRequest = false;
     throw new TypeError("Simulated interrupted bootstrap");
@@ -257,6 +270,64 @@ const account = storage.getOfflineAccountKey(
   "ledger-bootstrap-test-business",
 );
 
+test("an interrupted candidate is marked failed and never becomes active", async () => {
+  await storage.setOfflineUnlockCredential(
+    "ledger-bootstrap-test-user",
+    "ledger-bootstrap-test-business",
+    "local test password",
+  );
+  storage.configureOfflineWorkspace({
+    userId: "ledger-bootstrap-test-user",
+    businessId: "ledger-bootstrap-test-business",
+    businessName: "آزمایشی",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  lockDuringBootstrapPath = "/api/categories";
+
+  await assert.rejects(
+    storage.bootstrapOfflineWorkspace(account),
+    /Offline workspace was locked during snapshot bootstrap/,
+  );
+  const interrupted = await storage.getActiveOfflineWorkspace();
+  assert.equal(interrupted.snapshotStatus, "error");
+  assert.equal(interrupted.ledgerSnapshotGeneration ?? null, null);
+  assert.equal(interrupted.ledgerSnapshotCandidateGeneration, null);
+  assert.match(interrupted.lastSnapshotError, /locked during snapshot bootstrap/);
+});
+
+test("a stalled bootstrap request fails the candidate instead of remaining pending", async () => {
+  await storage.setOfflineUnlockCredential(
+    "ledger-bootstrap-test-user",
+    "ledger-bootstrap-test-business",
+    "local test password",
+  );
+  storage.configureOfflineWorkspace({
+    userId: "ledger-bootstrap-test-user",
+    businessId: "ledger-bootstrap-test-business",
+    businessName: "آزمایشی",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  stallBootstrapRequestPath = "/api/categories";
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, delay, ...args) =>
+    originalSetTimeout(callback, delay === 60_000 ? 0 : delay, ...args);
+
+  try {
+    await assert.rejects(
+      storage.bootstrapOfflineWorkspace(account),
+      /Offline bootstrap request timed out/,
+    );
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+
+  const interrupted = await storage.getActiveOfflineWorkspace();
+  assert.equal(interrupted.snapshotStatus, "error");
+  assert.equal(interrupted.ledgerSnapshotGeneration ?? null, null);
+  assert.equal(interrupted.ledgerSnapshotCandidateGeneration, null);
+  assert.match(interrupted.lastSnapshotError, /timed out/);
+});
+
 test("multi-page ledger snapshot activates atomically and survives an interrupted refresh", async () => {
   await storage.setOfflineUnlockCredential(
     "ledger-bootstrap-test-user",
@@ -298,6 +369,7 @@ test("multi-page ledger snapshot activates atomically and survives an interrupte
   categoryName = "active";
   await storage.bootstrapOfflineWorkspace(account);
   const active = await storage.getActiveOfflineWorkspace();
+  assert.equal(active.snapshotStatus, "complete");
   assert.equal(active.ledgerSnapshotFormatVersion, 2);
   assert.ok(active.ledgerSnapshotGeneration);
   assert.ok(active.ledgerSnapshotTimestamp);
@@ -403,6 +475,8 @@ test("multi-page ledger snapshot activates atomically and survives an interrupte
   networkAvailable = true;
   await assert.rejects(storage.bootstrapOfflineWorkspace(account), /Simulated interrupted bootstrap/);
   const afterFailure = await storage.getActiveOfflineWorkspace();
+  assert.equal(afterFailure.snapshotStatus, "error");
+  assert.equal(afterFailure.ledgerSnapshotCandidateGeneration, null);
   assert.equal(afterFailure.ledgerSnapshotGeneration, active.ledgerSnapshotGeneration);
   assert.equal(afterFailure.ledgerSnapshotTimestamp, active.ledgerSnapshotTimestamp);
   assert.deepEqual(

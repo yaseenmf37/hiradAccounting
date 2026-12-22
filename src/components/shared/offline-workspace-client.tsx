@@ -3,8 +3,10 @@
 import { useEffect, useState, type FormEvent } from "react";
 import DashboardClient from "@/app/dashboard-client";
 import {
+  bootstrapOfflineWorkspace,
   configureOfflineWorkspace,
   getActiveOfflineWorkspace,
+  getOfflineOutboxOperations,
   getOfflineWorkspaceOpenBlockReason,
   isOfflineWorkspaceUnlocked,
   loadOfflineAuthorization,
@@ -23,6 +25,7 @@ export default function OfflineWorkspaceClient() {
   const [error, setError] = useState("");
   const [password, setPassword] = useState("");
   const [unlocking, setUnlocking] = useState(false);
+  const [bootstrapResult, setBootstrapResult] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -127,6 +130,88 @@ export default function OfflineWorkspaceClient() {
     }
   }
 
+  async function bootstrapOfflineDataOnly() {
+    if (!savedWorkspace || unlocking) return;
+    if (!password) {
+      setError("رمز عبور حساب را وارد کنید.");
+      return;
+    }
+    if (!navigator.onLine) {
+      setError("برای دریافت اطلاعات آفلاین، ابتدا اتصال اینترنت را برقرار کنید.");
+      return;
+    }
+    setUnlocking(true);
+    setError("");
+    setBootstrapResult("");
+    const account = getOfflineAccountKey(
+      savedWorkspace.userId,
+      savedWorkspace.businessId,
+    );
+    try {
+      const verified = await verifyOfflineUnlockCredential(
+        savedWorkspace.userId,
+        savedWorkspace.businessId,
+        password,
+      );
+      if (!verified) {
+        setError("رمز عبور نادرست است یا قفل محلی برای این حساب تنظیم نشده است.");
+        return;
+      }
+      configureOfflineWorkspace({
+        userId: savedWorkspace.userId,
+        businessId: savedWorkspace.businessId,
+        businessName: savedWorkspace.businessName,
+      });
+      const authorization = await loadOfflineAuthorization(account);
+      const openBlockReason = getOfflineWorkspaceOpenBlockReason(
+        account,
+        authorization,
+      );
+      if (openBlockReason) {
+        setError(
+          openBlockReason === "authorization-invalid"
+            ? "مجوز آفلاین معتبر نیست؛ فضای کاری را دوباره آنلاین آماده کنید."
+            : "فضای آفلاین هنگام آماده‌سازی قفل شد؛ رمز عبور را دوباره وارد کنید.",
+        );
+        return;
+      }
+
+      const outbox = await getOfflineOutboxOperations(account);
+      const pendingCount = outbox.filter(
+        (operation) => operation.status === "pending" || operation.status === "syncing",
+      ).length;
+      const failedCount = outbox.filter(
+        (operation) => operation.status === "failed",
+      ).length;
+      setBootstrapResult(
+        `صف آفلاین (فقط خواندن): ${pendingCount} در انتظار، ${failedCount} ناموفق؛ هیچ عملیاتی ارسال نمی‌شود.`,
+      );
+      const previous = await getActiveOfflineWorkspace();
+      if (previous?.accountKey !== account) {
+        throw new Error("Offline workspace account changed before bootstrap.");
+      }
+
+      await bootstrapOfflineWorkspace(account);
+      const active = await getActiveOfflineWorkspace();
+      if (
+        active?.accountKey !== account ||
+        active.snapshotStatus !== "complete" ||
+        !active.ledgerSnapshotGeneration ||
+        active.ledgerSnapshotGeneration === previous.ledgerSnapshotGeneration
+      ) {
+        throw new Error("A fresh complete offline generation was not published.");
+      }
+      setBootstrapResult(
+        `دریافت کامل شد؛ نسل جدید فعال است. صف آفلاین بررسی شد و همگام‌سازی نشد (${pendingCount} در انتظار، ${failedCount} ناموفق).`,
+      );
+      setPassword("");
+    } catch {
+      setError("دریافت اطلاعات آفلاین کامل نشد؛ نسل فعال قبلی حفظ شده است.");
+    } finally {
+      setUnlocking(false);
+    }
+  }
+
   if (!loaded) {
     return (
       <main className="min-h-screen bg-[#0b0f14] p-8 text-center text-sm text-slate-400">
@@ -168,7 +253,22 @@ export default function OfflineWorkspaceClient() {
               >
                 {unlocking ? "در حال بررسی..." : "بازکردن فضای آفلاین"}
               </button>
+              <button
+                type="button"
+                onClick={() => void bootstrapOfflineDataOnly()}
+                disabled={unlocking}
+                className="w-full rounded-xl border border-[#293642] px-4 py-3 text-sm font-bold text-slate-200 disabled:opacity-60"
+              >
+                {unlocking
+                  ? "در حال دریافت اطلاعات..."
+                  : "دریافت آفلاین فقط (بدون همگام‌سازی صف)"}
+              </button>
             </form>
+          )}
+          {bootstrapResult && (
+            <p role="status" className="mt-4 text-sm text-slate-300">
+              {bootstrapResult}
+            </p>
           )}
           {error && (
             <p role="alert" className="mt-4 text-sm text-red-300">

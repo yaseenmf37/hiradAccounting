@@ -16,6 +16,7 @@ const OUTBOX_STORE = "outbox";
 const CREDENTIAL_STORE = "offlineCredentials";
 const ACTIVE_WORKSPACE_KEY = "active";
 const MAX_RESPONSE_BYTES = 2_000_000;
+const BOOTSTRAP_REQUEST_TIMEOUT_MS = 60_000;
 const OFFLINE_CREDENTIAL_ITERATIONS = 310_000;
 const OFFLINE_KEY_FORMAT_VERSION = 2;
 const OFFLINE_CREDENTIAL_FORMAT_VERSION = 2;
@@ -2293,24 +2294,40 @@ async function beginLedgerSnapshotGeneration(account: string) {
     transaction.onabort = () =>
       reject(transaction.error ?? new Error("شروع snapshot دفتر حساب لغو شد."));
   });
-  const workspace = await getActiveOfflineWorkspace();
-  if (
-    workspace?.accountKey !== account ||
-    workspace.ledgerSnapshotCandidateGeneration !== generation
-  ) {
-    throw new Error("شروع snapshot دفتر حساب با اجرای هم‌زمان جایگزین شد.");
+  try {
+    const workspace = await getActiveOfflineWorkspace();
+    if (
+      workspace?.accountKey !== account ||
+      workspace.ledgerSnapshotCandidateGeneration !== generation
+    ) {
+      throw new Error("شروع snapshot دفتر حساب با اجرای هم‌زمان جایگزین شد.");
+    }
+    console.info("[offline-snapshot-diagnostic]", {
+      event: "bootstrap-generation-start",
+      candidateGeneration: generation.slice(0, 8),
+      previousActiveGeneration:
+        workspace.ledgerSnapshotGeneration?.slice(0, 8) ?? null,
+      status: workspace.snapshotStatus ?? "missing",
+    });
+    return {
+      generation,
+      previousActiveGeneration: workspace.ledgerSnapshotGeneration ?? null,
+    };
+  } catch (error) {
+    const message = error instanceof Error
+      ? error.message
+      : "Offline snapshot initialization did not complete.";
+    try {
+      await failLedgerSnapshotGeneration(account, generation, message);
+    } catch (statusError) {
+      throw new AggregateError(
+        [error, statusError],
+        "Offline snapshot initialization failed and its status could not be saved.",
+        { cause: error },
+      );
+    }
+    throw error;
   }
-  console.info("[offline-snapshot-diagnostic]", {
-    event: "bootstrap-generation-start",
-    candidateGeneration: generation.slice(0, 8),
-    previousActiveGeneration:
-      workspace.ledgerSnapshotGeneration?.slice(0, 8) ?? null,
-    status: workspace.snapshotStatus ?? "missing",
-  });
-  return {
-    generation,
-    previousActiveGeneration: workspace.ledgerSnapshotGeneration ?? null,
-  };
 }
 
 async function publishLedgerSnapshot(account: string, generation: string) {
@@ -2416,6 +2433,11 @@ async function performWorkspaceBootstrap(account: string) {
   if (!isOfflineWorkspaceUnlocked(account)) return;
   const { generation, previousActiveGeneration } =
     await beginLedgerSnapshotGeneration(account);
+  const requireWorkspaceUnlocked = () => {
+    if (!isOfflineWorkspaceUnlocked(account)) {
+      throw new Error("Offline workspace was locked during snapshot bootstrap.");
+    }
+  };
   let lastBootstrapTarget = "none";
   let ledgerBootstrapRequestCount = 0;
   const invoiceIds = new Set<string>();
@@ -2468,61 +2490,90 @@ async function performWorkspaceBootstrap(account: string) {
         generation: generation.slice(0, 8),
       });
     }
-    const response = await bootstrapNetworkFetch(input, init);
-    let cacheResult: "stored" | "not-stored" | "failed" = "not-stored";
-    let cacheReason: string | undefined;
-    let responseSize: number | undefined;
-    if (
-      response.ok &&
-      response.headers.get("content-type")?.includes("application/json") &&
-      isOfflineWorkspaceUnlocked(account)
-    ) {
-      try {
-        const payload: unknown = await response.clone().json();
-        responseSize = new TextEncoder()
-          .encode(JSON.stringify(payload))
-          .byteLength;
-        await saveResponse(
-          account,
-          cacheUrl,
-          payload,
-          responseSize,
-          generation,
-        );
-        cacheResult = "stored";
-      } catch (error) {
-        cacheResult = "failed";
-        cacheReason = error instanceof Error ? error.name : "unknown-storage-error";
-        responseStorageFailures.set(response, { url: cacheUrl, error });
-        reportOfflineStorageError(error, {
-          accountKey: account,
-          operation: "cache-bootstrap-response",
-          url: cacheUrl,
-        });
-      }
+    const requestController = new AbortController();
+    const sourceSignal =
+      init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const abortFromSource = () => requestController.abort(sourceSignal?.reason);
+    if (sourceSignal?.aborted) {
+      abortFromSource();
     } else {
-      cacheReason = !response.ok
-        ? "http-response-not-ok"
-        : !response.headers.get("content-type")?.includes("application/json")
-          ? "non-json-response"
-          : "offline-workspace-locked";
+      sourceSignal?.addEventListener("abort", abortFromSource, { once: true });
     }
-    logOfflineSnapshotDiagnostic("bootstrap-cache-write", requestUrl, {
-      generation: generation.slice(0, 8),
-      result: cacheResult,
-      ...(cacheReason ? { reason: cacheReason } : {}),
-      ...(responseSize === undefined ? {} : { responseBytes: responseSize }),
-      status: response.status,
+
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => {
+        requestController.abort();
+        reject(new Error("Offline bootstrap request timed out."));
+      }, BOOTSTRAP_REQUEST_TIMEOUT_MS);
     });
-    return response;
+    const request = (async () => {
+      const response = await bootstrapNetworkFetch(input, {
+        ...init,
+        signal: requestController.signal,
+      });
+      let cacheResult: "stored" | "not-stored" | "failed" = "not-stored";
+      let cacheReason: string | undefined;
+      let responseSize: number | undefined;
+      if (
+        response.ok &&
+        response.headers.get("content-type")?.includes("application/json") &&
+        isOfflineWorkspaceUnlocked(account)
+      ) {
+        try {
+          const payload: unknown = await response.clone().json();
+          responseSize = new TextEncoder()
+            .encode(JSON.stringify(payload))
+            .byteLength;
+          await saveResponse(
+            account,
+            cacheUrl,
+            payload,
+            responseSize,
+            generation,
+          );
+          cacheResult = "stored";
+        } catch (error) {
+          cacheResult = "failed";
+          cacheReason = error instanceof Error ? error.name : "unknown-storage-error";
+          responseStorageFailures.set(response, { url: cacheUrl, error });
+          reportOfflineStorageError(error, {
+            accountKey: account,
+            operation: "cache-bootstrap-response",
+            url: cacheUrl,
+          });
+        }
+      } else {
+        cacheReason = !response.ok
+          ? "http-response-not-ok"
+          : !response.headers.get("content-type")?.includes("application/json")
+            ? "non-json-response"
+            : "offline-workspace-locked";
+      }
+      logOfflineSnapshotDiagnostic("bootstrap-cache-write", requestUrl, {
+        generation: generation.slice(0, 8),
+        result: cacheResult,
+        ...(cacheReason ? { reason: cacheReason } : {}),
+        ...(responseSize === undefined ? {} : { responseBytes: responseSize }),
+        status: response.status,
+      });
+      return response;
+    })();
+
+    try {
+      return await Promise.race([request, timeout]);
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      sourceSignal?.removeEventListener("abort", abortFromSource);
+    }
   };
   try {
     await setOfflineSnapshotStatus(account, "pending");
-    if (!isOfflineWorkspaceUnlocked(account)) return;
+    requireWorkspaceUnlocked();
     const categoriesResponse = await bootstrapFetch("/api/categories", {
       cache: "no-store",
     });
-    if (!isOfflineWorkspaceUnlocked(account)) return;
+    requireWorkspaceUnlocked();
     assertResponseWasSaved(categoriesResponse, "/api/categories");
     if (!categoriesResponse.ok) {
       throw new Error(`Offline bootstrap failed for /api/categories: ${categoriesResponse.status}`);
@@ -2548,7 +2599,7 @@ async function performWorkspaceBootstrap(account: string) {
         const response = await bootstrapFetch(requestUrl, {
           cache: "no-store",
         });
-        if (!isOfflineWorkspaceUnlocked(account)) return;
+        requireWorkspaceUnlocked();
         assertResponseWasSaved(response, requestUrl);
         if (!response.ok) {
           throw new Error(`Offline bootstrap failed for ${dataset.path}: ${response.status}`);
@@ -2630,10 +2681,10 @@ async function performWorkspaceBootstrap(account: string) {
 
     const fetchedProductDetails = new Set<string>();
     const fetchProductDetails = async (productId: string) => {
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       const detailUrl = `/api/products/${encodeURIComponent(productId)}`;
       const detailResponse = await bootstrapFetch(detailUrl, { cache: "no-store" });
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       assertResponseWasSaved(detailResponse, detailUrl);
       if (!detailResponse.ok) {
         throw new Error(`Offline bootstrap failed for ${detailUrl}: ${detailResponse.status}`);
@@ -2656,7 +2707,7 @@ async function performWorkspaceBootstrap(account: string) {
 
       const requestUrl = `/api/products/${encodeURIComponent(productId)}/movements`;
       const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       assertResponseWasSaved(response, requestUrl);
       if (!response.ok) {
         throw new Error(`Offline bootstrap failed for ${requestUrl}: ${response.status}`);
@@ -2675,14 +2726,14 @@ async function performWorkspaceBootstrap(account: string) {
 
     for (const productId of productIds) {
       await fetchProductDetails(productId);
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
     }
 
     for (const invoiceId of invoiceIds) {
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       const requestUrl = `/api/invoices/${encodeURIComponent(invoiceId)}`;
       const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       assertResponseWasSaved(response, requestUrl);
       if (!response.ok) {
         throw new Error(`Offline bootstrap failed for ${requestUrl}: ${response.status}`);
@@ -2704,7 +2755,7 @@ async function performWorkspaceBootstrap(account: string) {
 
       const revisionsUrl = `/api/invoices/${encodeURIComponent(invoiceId)}/revisions`;
       const revisionsResponse = await bootstrapFetch(revisionsUrl, { cache: "no-store" });
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       assertResponseWasSaved(revisionsResponse, revisionsUrl);
       if (!revisionsResponse.ok) {
         throw new Error(`Offline bootstrap failed for ${revisionsUrl}: ${revisionsResponse.status}`);
@@ -2741,7 +2792,7 @@ async function performWorkspaceBootstrap(account: string) {
         const requestUrl =
           `/api/contacts/${encodeURIComponent(contactId)}/${endpoint}?${params}`;
         const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
-        if (!isOfflineWorkspaceUnlocked(account)) return;
+        requireWorkspaceUnlocked();
         assertResponseWasSaved(response, requestUrl);
         if (!response.ok) {
           throw new Error(`Offline bootstrap failed for ${requestUrl}: ${response.status}`);
@@ -2868,7 +2919,7 @@ async function performWorkspaceBootstrap(account: string) {
     };
 
     for (const contactId of contactIds) {
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       await fetchContactPages(contactId, "ledger", "entries", { limit: "50" });
       await fetchContactPages(
         contactId,
@@ -2880,10 +2931,10 @@ async function performWorkspaceBootstrap(account: string) {
 
     for (const invoiceId of invoiceIds) {
       if (invoiceDetailsFetched.has(invoiceId)) continue;
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       const requestUrl = `/api/invoices/${encodeURIComponent(invoiceId)}`;
       const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       assertResponseWasSaved(response, requestUrl);
       if (!response.ok) {
         throw new Error(`Offline bootstrap failed for ${requestUrl}: ${response.status}`);
@@ -2906,7 +2957,7 @@ async function performWorkspaceBootstrap(account: string) {
       const revisionsResponse = await bootstrapFetch(revisionsUrl, {
         cache: "no-store",
       });
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       assertResponseWasSaved(revisionsResponse, revisionsUrl);
       if (!revisionsResponse.ok) {
         throw new Error(
@@ -2928,7 +2979,7 @@ async function performWorkspaceBootstrap(account: string) {
     const needsReviewResponse = await bootstrapFetch("/api/products/needs-review", {
       cache: "no-store",
     });
-    if (!isOfflineWorkspaceUnlocked(account)) return;
+    requireWorkspaceUnlocked();
     assertResponseWasSaved(needsReviewResponse, "/api/products/needs-review");
     if (!needsReviewResponse.ok) {
       throw new Error(
@@ -2989,7 +3040,7 @@ async function performWorkspaceBootstrap(account: string) {
       }
       if (!fetchedProductDetails.has(productId)) {
         await fetchProductDetails(productId);
-        if (!isOfflineWorkspaceUnlocked(account)) return;
+        requireWorkspaceUnlocked();
       }
     }
 
@@ -3001,7 +3052,7 @@ async function performWorkspaceBootstrap(account: string) {
       if (returnCursor) params.set("cursor", returnCursor);
       const requestUrl = `/api/returns?${params}`;
       const returnsResponse = await bootstrapFetch(requestUrl, { cache: "no-store" });
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       assertResponseWasSaved(returnsResponse, requestUrl);
       if (!returnsResponse.ok) {
         throw new Error(`Offline bootstrap failed for ${requestUrl}: ${returnsResponse.status}`);
@@ -3054,7 +3105,7 @@ async function performWorkspaceBootstrap(account: string) {
       const requestUrl =
         `/api/returns/${encodeURIComponent(returnId)}?type=${returnRecord.type}`;
       const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       assertResponseWasSaved(response, requestUrl);
       if (!response.ok) {
         throw new Error(`Offline bootstrap failed for ${requestUrl}: ${response.status}`);
@@ -3080,7 +3131,7 @@ async function performWorkspaceBootstrap(account: string) {
     }
 
     const dashboardResponse = await bootstrapFetch("/api/dashboard", { cache: "no-store" });
-    if (!isOfflineWorkspaceUnlocked(account)) return;
+    requireWorkspaceUnlocked();
     assertResponseWasSaved(dashboardResponse, "/api/dashboard");
     if (!dashboardResponse.ok) {
       throw new Error(`Offline bootstrap failed for dashboard: ${dashboardResponse.status}`);
@@ -3088,7 +3139,7 @@ async function performWorkspaceBootstrap(account: string) {
     await dashboardResponse.json();
 
     const reportsResponse = await bootstrapFetch("/api/reports?", { cache: "no-store" });
-    if (!isOfflineWorkspaceUnlocked(account)) return;
+    requireWorkspaceUnlocked();
     assertResponseWasSaved(reportsResponse, "/api/reports");
     if (!reportsResponse.ok) {
       throw new Error(`Offline bootstrap failed for reports: ${reportsResponse.status}`);
@@ -3118,7 +3169,7 @@ async function performWorkspaceBootstrap(account: string) {
       });
       const requestUrl = `/api/reports?${params}`;
       const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
-      if (!isOfflineWorkspaceUnlocked(account)) return;
+      requireWorkspaceUnlocked();
       assertResponseWasSaved(response, requestUrl);
       if (!response.ok) {
         throw new Error(`Offline bootstrap failed for ${requestUrl}: ${response.status}`);
@@ -3141,7 +3192,6 @@ async function performWorkspaceBootstrap(account: string) {
       ledgerBootstrapRequestCount,
     });
   } catch (error) {
-    if (!isOfflineWorkspaceUnlocked(account)) return;
     console.info("[offline-snapshot-diagnostic]", {
       event: "bootstrap-failed",
       candidateGeneration: generation.slice(0, 8),
