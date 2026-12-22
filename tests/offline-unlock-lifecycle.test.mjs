@@ -36,6 +36,20 @@ let ledgerRequests = 0;
 let contactInvoiceRequests = 0;
 let networkUnavailable = false;
 const postedOperations = [];
+const cachedLedgerEntries = Array.from({ length: 51 }, (_, index) => ({
+  id: `ledger-entry-${String(index).padStart(3, "0")}`,
+  kind: "INVOICE",
+  date: new Date(Date.UTC(2026, 0, index + 1)).toISOString(),
+  title: "فاکتور",
+  reference: `INV-${index}`,
+  direction: "DEBIT",
+  amount: "10",
+  description: null,
+  balance: String((index + 1) * 10),
+  signedAmount: "10",
+}));
+const encodeCursor = (date, id) =>
+  Buffer.from(JSON.stringify({ date, id })).toString("base64url");
 const networkFetch = async (input, init = {}) => {
   const url = new URL(String(input), browserWindow.location.href);
   if (networkUnavailable) throw new TypeError("Failed to fetch");
@@ -98,6 +112,7 @@ const networkFetch = async (input, init = {}) => {
     return Response.json({
       invoice: {
         id: "cached-invoice",
+        items: [],
         payments: [{ amount: "300" }],
         salesReturns: [{ id: "sales-return-1", total: "50" }],
         purchaseReturns: [{ id: "purchase-return-1", total: "25" }],
@@ -109,28 +124,48 @@ const networkFetch = async (input, init = {}) => {
   }
   if (url.pathname === "/api/contacts/cached-contact/ledger") {
     ledgerRequests += 1;
-    const secondPage = url.searchParams.has("cursor");
+    const cursor = url.searchParams.get("cursor");
+    const cursorData = cursor
+      ? JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"))
+      : null;
+    const start = cursorData
+      ? cachedLedgerEntries.findIndex((entry) => entry.id === cursorData.id) + 1
+      : 0;
+    const entries = cachedLedgerEntries.slice(start, start + 50);
+    const last = entries.at(-1);
+    const hasMore = start + entries.length < cachedLedgerEntries.length;
     return Response.json({
       contact: { id: "cached-contact" },
-      summary: { balance: "625" },
-      entries: [{
-        id: secondPage ? "ledger-entry-2" : "ledger-entry-1",
-        amount: secondPage ? "25" : "600",
-        balance: secondPage ? "625" : "600",
-      }],
-      total: 2,
-      nextCursor: secondPage ? null : "next-ledger",
+      summary: {
+        openingBalance: "0",
+        totalDebit: "510",
+        totalCredit: "0",
+        balance: "510",
+        balanceStatus: "CONTACT_OWES_BUSINESS",
+        transactionCount: cachedLedgerEntries.length,
+      },
+      customerCredit: { availableAmount: "0" },
+      entries,
+      total: cachedLedgerEntries.length,
+      nextCursor: hasMore && last ? encodeCursor(last.date, last.id) : null,
     });
   }
   if (url.pathname === "/api/contacts/cached-contact/invoices") {
     contactInvoiceRequests += 1;
-    const secondPage = url.searchParams.has("cursor");
     return Response.json({
       invoices: [{
-        id: secondPage ? "cached-invoice-2" : "cached-invoice",
-        invoiceNumber: secondPage ? "INV-CACHED-2" : "INV-CACHED",
+        id: "cached-invoice",
+        invoiceNumber: "INV-CACHED",
+        type: "SALE",
+        invoiceDate: "2026-01-01T00:00:00.000Z",
+        total: "300",
+        paidAmount: "300",
+        discountAmount: "0",
+        creditAppliedAmount: "0",
+        balanceDue: "0",
+        paymentMethods: [],
       }],
-      nextCursor: secondPage ? null : "next-invoice",
+      nextCursor: null,
     });
   }
   const collections = {
@@ -148,7 +183,11 @@ const networkFetch = async (input, init = {}) => {
       contacts: [{ id: "cached-contact" }],
       invoices: [{ id: "cached-invoice" }],
     }[collection] ?? [];
-    return Response.json({ [collection]: records, nextCursor: null });
+    return Response.json({
+      [collection]: records,
+      ...(collection === "contacts" ? { total: records.length } : {}),
+      nextCursor: null,
+    });
   }
   throw new Error(`Unexpected GET request: ${url.pathname}`);
 };
@@ -215,7 +254,7 @@ test("login, unlock, bootstrap, lock, reopen, and sync preserve Outbox without d
   assert.equal((await storage.getActiveOfflineWorkspace()).snapshotStatus, "complete");
   assert.equal(detailRequests, 1, "bootstrap captures full invoice details");
   assert.equal(ledgerRequests, 2, "bootstrap captures every contact ledger page");
-  assert.equal(contactInvoiceRequests, 2, "bootstrap captures every related-invoice page");
+  assert.equal(contactInvoiceRequests, 1, "bootstrap captures the complete related-invoice page");
   assert.equal(
     (await storage.getCachedEndpointPayloads(
       account,
@@ -242,21 +281,14 @@ test("login, unlock, bootstrap, lock, reopen, and sync preserve Outbox without d
     "/api/contacts/cached-contact/ledger",
   );
   assert.equal(cachedLedger.length, 2);
-  assert.equal(cachedLedger[0].summary.balance, "625");
+  assert.equal(cachedLedger[0].summary.balance, "510");
   networkUnavailable = true;
   navigator.onLine = false;
   const offlineDetail = await browserWindow.fetch("/api/invoices/cached-invoice");
-  assert.equal(offlineDetail.headers.get("X-Hirad-Offline-Cache"), "true");
+  assert.equal(offlineDetail.headers.get("X-Hirad-Offline-Cache"), "snapshot");
   assert.equal((await offlineDetail.json()).invoice.salesReturns.length, 1);
-  await assert.rejects(
-    browserWindow.fetch("/api/invoices/not-cached"),
-    (error) => {
-      assert.ok(error instanceof TypeError);
-      assert.match(error.message, /درخواست در حافظه آفلاین موجود نیست/);
-      return true;
-    },
-    "an offline cache miss rejects as a network failure so client screens can use their snapshots",
-  );
+  const missingInvoiceDetail = await browserWindow.fetch("/api/invoices/not-cached");
+  assert.equal((await missingInvoiceDetail.json()).offlineIncomplete, true);
   networkUnavailable = false;
   navigator.onLine = true;
 

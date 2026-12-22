@@ -8,6 +8,7 @@ import DateObject from "react-date-object";
 import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
 import { formatInvoiceDate, invoiceDateToDay } from "@/lib/invoice-dates";
+import { filterOfflineReturnsByDate } from "@/lib/offline-return-filters";
 import { formatMoney } from "@/lib/currency";
 import useDebouncedValue from "@/hooks/use-debounced-value";
 import ReturnPrintView, { type ReturnPrintData } from "./return-print-view";
@@ -172,7 +173,10 @@ export default function ReturnsClient({
             "/api/returns",
             "returns",
           ) as ReturnListItem[];
-          const filtered = cached
+          const fromDay = fromDate ? invoiceDateToDay(fromDate) : null;
+          const toDay = toDate ? invoiceDateToDay(toDate) : null;
+          const dateFiltered = filterOfflineReturnsByDate(cached, fromDay, toDay);
+          const filtered = dateFiltered
             .filter((entry) =>
               typeFilter === "ALL" || entry.type === typeFilter,
             )
@@ -219,7 +223,18 @@ export default function ReturnsClient({
             : "دریافت جزئیات مرجوعی ناموفق بود."
         );
       }
-      setDetail(data.return as ReturnDetail);
+      const returnDetail = data?.return;
+      if (
+        !returnDetail ||
+        typeof returnDetail !== "object" ||
+        returnDetail.id !== entry.id ||
+        returnDetail.type !== entry.type ||
+        !Array.isArray(returnDetail.items) ||
+        !Array.isArray(returnDetail.payments)
+      ) {
+        throw new Error("جزئیات کامل مرجوعی در دسترس نیست.");
+      }
+      setDetail(returnDetail as ReturnDetail);
     } catch (err) {
       setError(err instanceof Error ? err.message : "خطای غیرمنتظره رخ داد.");
     } finally {

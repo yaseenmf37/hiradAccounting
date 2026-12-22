@@ -14,6 +14,7 @@
     "test:offline-bootstrap": "tsx --test tests/offline-category-bootstrap.test.mjs",
     "test:offline-lifecycle": "tsx --test tests/offline-unlock-lifecycle.test.mjs",
     "test:offline-precache": "node --test tests/offline-precache-manifest.test.mjs",
+    "test:offline-ledger": "tsx --test tests/offline-ledger.test.mjs tests/offline-ledger-bootstrap.test.mjs",
     "test:db-env": "node --test tests/development-database-env.test.mjs",
     "test:payment-allocation": "tsx --test tests/payment-allocation.test.mjs",
     "test:payment-postgres": "tsx --test tests/payment-postgres.integration.test.mjs",

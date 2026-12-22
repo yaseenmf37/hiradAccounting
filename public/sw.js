@@ -112,6 +112,12 @@ async function cacheOfflineShell() {
     ...uniqueAssets,
     ...cssMediaAssets,
   ]);
+  const MAX_DISCOVERED_ASSETS = 300;
+  if (uniqueAssets.length > MAX_DISCOVERED_ASSETS) {
+    throw new Error(
+      `Offline shell asset discovery exceeded ${MAX_DISCOVERED_ASSETS} assets.`,
+    );
+  }
 
   let nextAssetIndex = 0;
   const workerCount = Math.min(6, uniqueAssets.length);
@@ -125,6 +131,24 @@ async function cacheOfflineShell() {
           throw new Error(
             `Offline asset failed: ${asset} (HTTP ${assetResponse.status})`,
           );
+        }
+        if (new URL(asset, self.location.origin).pathname.endsWith(".js")) {
+          const jsText = await assetResponse.clone().text();
+          const jsAssets = discovery.extractJsAssetUrls(
+            jsText,
+            new URL(asset, self.location.origin).toString(),
+            self.location.origin,
+          );
+          for (const jsAsset of jsAssets) {
+            if (!uniqueAssets.includes(jsAsset)) {
+              uniqueAssets.push(jsAsset);
+              if (uniqueAssets.length > MAX_DISCOVERED_ASSETS) {
+                throw new Error(
+                  `Offline shell asset discovery exceeded ${MAX_DISCOVERED_ASSETS} assets.`,
+                );
+              }
+            }
+          }
         }
         const assetCache = asset.startsWith("/_next/static/")
           ? await caches.open(STATIC_CACHE)

@@ -9,6 +9,13 @@
     ) {
       return null;
     }
+    if (trimmed.startsWith("static/chunks/") || trimmed.startsWith("static/media/")) {
+      return normalizeAssetUrl(
+        `/_next/${trimmed}`,
+        baseUrl,
+        allowedOrigin,
+      );
+    }
     try {
       const url = new URL(trimmed, baseUrl);
       if (
@@ -44,6 +51,17 @@
         urls.push(url);
       }
     }
+    const inlineStaticPattern =
+      /\/_next\/static\/[^\s"'`<>]+?\.(?:js|css|woff2|svg|png|jpg|jpeg|webp)/gi;
+    let staticMatch;
+    while ((staticMatch = inlineStaticPattern.exec(markup))) {
+      const url = normalizeAssetUrl(
+        staticMatch[0],
+        baseUrl,
+        allowedOrigin,
+      );
+      if (url) urls.push(url);
+    }
     return uniqueAssetUrls(urls);
   }
 
@@ -59,10 +77,25 @@
     return uniqueAssetUrls(urls);
   }
 
+  function extractJsAssetUrls(js, baseUrl, allowedOrigin) {
+    if (typeof js !== "string") return [];
+    const urls = [];
+    const staticPattern =
+      /(?:\/?_next\/static\/[^\s"'`<>]+?\.(?:js|css)|static\/(?:chunks|media)\/[^\s"'`<>]+?\.(?:js|css|woff2))/gi;
+    let match;
+    while ((match = staticPattern.exec(js))) {
+      const raw = match[0];
+      const url = normalizeAssetUrl(raw, baseUrl, allowedOrigin);
+      if (url) urls.push(url);
+    }
+    return uniqueAssetUrls(urls);
+  }
+
   globalThis.HiradOfflineAssetDiscovery = {
     normalizeAssetUrl,
     uniqueAssetUrls,
     extractHtmlAssetUrls,
     extractCssAssetUrls,
+    extractJsAssetUrls,
   };
 })();

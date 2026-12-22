@@ -6,6 +6,12 @@ import {
 } from "@prisma/client";
 import { getCurrentUser } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import {
+  calculateCanonicalLedgerRunningPage,
+  calculateCanonicalLedgerSummary,
+  calculateCanonicalLedgerSummaryValues,
+  canonicalLedgerSignedAmount,
+} from "@/lib/offline-ledger";
 
 type RouteContext = {
   params: Promise<{ contactId: string }>;
@@ -469,38 +475,69 @@ if (
     if (!summary) throw new Error("LEDGER_SUMMARY_MISSING");
     const hasMore = pageRows.length > limit;
     const page = hasMore ? pageRows.slice(0, limit) : pageRows;
-    let runningBalance = BigInt(page[0]?.pageOpeningBalance ?? summary.openingBalance);
-    const entriesWithBalance = page.map((entry) => {
-      runningBalance += entry.signedAmount;
-      return {
+    const canonicalPageEntries = page.map((entry) => ({
+      id: entry.id,
+      kind: entry.kind,
+      date: entry.date.toISOString(),
+      direction: entry.direction,
+      amount: entry.amount.toString(),
+      paymentMethod: entry.paymentMethod ?? undefined,
+      checkClearedAt: entry.checkClearedAt?.toISOString() ?? null,
+      signedAmount: canonicalLedgerSignedAmount({
         id: entry.id,
         kind: entry.kind,
-        title: entry.title,
-        reference: entry.reference,
+        date: entry.date.toISOString(),
         direction: entry.direction,
         amount: entry.amount.toString(),
-        date: entry.date.toISOString(),
-        description: entry.description,
-        ...(entry.paymentMethod
+        paymentMethod: entry.paymentMethod ?? undefined,
+        checkClearedAt: entry.checkClearedAt?.toISOString() ?? null,
+        signedAmount: entry.signedAmount.toString(),
+      }).toString(),
+    }));
+    const pageWithBalance = calculateCanonicalLedgerRunningPage(
+      canonicalPageEntries,
+      BigInt(page[0]?.pageOpeningBalance ?? summary.openingBalance),
+    );
+    const entriesWithBalance = pageWithBalance.map((entry) => {
+      const source = page.find((row) => row.id === entry.id);
+      if (!source) throw new Error("LEDGER_ENTRY_MAPPING_MISSING");
+      return {
+        id: source.id,
+        kind: source.kind,
+        title: source.title,
+        reference: source.reference,
+        direction: source.direction,
+        amount: source.amount.toString(),
+        date: source.date.toISOString(),
+        description: source.description,
+        ...(source.paymentMethod
           ? {
-              paymentMethod: entry.paymentMethod,
-              trackingNumber: entry.trackingNumber,
+              paymentMethod: source.paymentMethod,
+              trackingNumber: source.trackingNumber,
               paymentDetails: {
-                checkNumber: entry.checkNumber,
-                checkIssuedAt: entry.checkIssuedAt?.toISOString() ?? null,
-                checkDueAt: entry.checkDueAt?.toISOString() ?? null,
-                checkClearedAt: entry.checkClearedAt?.toISOString() ?? null,
-                payableTo: entry.payableTo,
-                destinationDetails: entry.destinationDetails,
+                checkNumber: source.checkNumber,
+                checkIssuedAt: source.checkIssuedAt?.toISOString() ?? null,
+                checkDueAt: source.checkDueAt?.toISOString() ?? null,
+                checkClearedAt: source.checkClearedAt?.toISOString() ?? null,
+                payableTo: source.payableTo,
+                destinationDetails: source.destinationDetails,
               },
             }
           : {}),
-        ...(entry.invoiceId ? { invoiceId: entry.invoiceId } : {}),
-        balance: runningBalance.toString(),
+        ...(source.invoiceId ? { invoiceId: source.invoiceId } : {}),
+        signedAmount: entry.signedAmount,
+        balance: entry.balance,
       };
     });
     const openingBalance = BigInt(summary.openingBalance);
-    const balance = openingBalance + BigInt(summary.rangeDelta);
+    const canonicalSummary = calculateCanonicalLedgerSummaryValues(
+      openingBalance,
+      BigInt(summary.rangeDelta),
+      BigInt(summary.totalDebit),
+      BigInt(summary.totalCredit),
+      summary.transactionCount,
+    );
+    const balance = BigInt(canonicalSummary.balance);
     const lastEntry = page.at(-1);
     const nextCursor =
       hasMore && lastEntry

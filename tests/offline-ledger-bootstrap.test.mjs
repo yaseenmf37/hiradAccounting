@@ -1,0 +1,321 @@
+import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
+import { indexedDB, IDBKeyRange } from "fake-indexeddb";
+import { test } from "node:test";
+
+Object.defineProperty(globalThis, "crypto", {
+  configurable: true,
+  value: webcrypto,
+});
+Object.defineProperty(globalThis, "indexedDB", {
+  configurable: true,
+  value: indexedDB,
+});
+Object.defineProperty(globalThis, "IDBKeyRange", {
+  configurable: true,
+  value: IDBKeyRange,
+});
+Object.defineProperty(globalThis, "BroadcastChannel", {
+  configurable: true,
+  value: undefined,
+});
+
+const browserWindow = new EventTarget();
+browserWindow.location = {
+  href: "http://localhost/",
+  origin: "http://localhost",
+};
+
+const encodeCursor = (date, id) =>
+  Buffer.from(JSON.stringify({ date, id })).toString("base64url");
+const ledgerEntries = Array.from({ length: 51 }, (_, index) => ({
+  id: `entry-${String(index).padStart(3, "0")}`,
+  kind: "INVOICE",
+  date: new Date(Date.UTC(2026, 0, index + 1)).toISOString(),
+  title: "فاکتور",
+  reference: `INV-${index}`,
+  direction: "DEBIT",
+  amount: "10",
+  description: null,
+  balance: String((index + 1) * 10),
+  signedAmount: "10",
+}));
+const invoices = Array.from({ length: 51 }, (_, index) => ({
+  id: `invoice-${String(index).padStart(3, "0")}`,
+  invoiceNumber: `INV-${index}`,
+  type: "SALE",
+  invoiceDate: new Date(Date.UTC(2026, 0, index + 1)).toISOString(),
+  total: "10",
+  paidAmount: "0",
+  discountAmount: "0",
+  creditAppliedAmount: "0",
+  balanceDue: index % 2 === 0 ? "10" : "0",
+  paymentMethods: [],
+})).reverse();
+
+let failLedgerRequest = false;
+let networkAvailable = true;
+let categoryName = "previous";
+browserWindow.fetch = async (input) => {
+  if (!networkAvailable) throw new TypeError("Failed to fetch");
+  const url = new URL(
+    input instanceof Request ? input.url : String(input),
+    browserWindow.location.href,
+  );
+  if (failLedgerRequest && url.pathname === "/api/contacts/contact-1/ledger") {
+    failLedgerRequest = false;
+    throw new TypeError("Simulated interrupted bootstrap");
+  }
+  if (url.pathname === "/api/categories") {
+    return Response.json({ categories: [{ id: "category-1", name: categoryName }] });
+  }
+  if (url.pathname === "/api/contacts") {
+    return Response.json({
+      contacts: [{ id: "contact-1", name: "مشتری آزمایشی" }],
+      total: 1,
+      nextCursor: null,
+    });
+  }
+  if (url.pathname === "/api/products") {
+    return Response.json({ products: [], nextCursor: null });
+  }
+  if (url.pathname === "/api/invoices") {
+    return Response.json({ invoices: [], nextCursor: null });
+  }
+  if (
+    url.pathname === "/api/payments" ||
+    url.pathname === "/api/expenses" ||
+    url.pathname === "/api/backorders"
+  ) {
+    const collection = url.pathname.split("/").pop();
+    return Response.json({ [collection]: [], nextCursor: null });
+  }
+  if (url.pathname === "/api/contacts/contact-1/ledger") {
+    const cursor = url.searchParams.get("cursor");
+    const cursorData = cursor
+      ? JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"))
+      : null;
+    const start = cursorData
+      ? ledgerEntries.findIndex((entry) => entry.id === cursorData.id) + 1
+      : 0;
+    const page = ledgerEntries.slice(start, start + 50);
+    const last = page.at(-1);
+    const hasMore = start + page.length < ledgerEntries.length;
+    return Response.json({
+      contact: { id: "contact-1", name: "مشتری آزمایشی" },
+      summary: { transactionCount: ledgerEntries.length },
+      customerCredit: { availableAmount: "0" },
+      entries: page,
+      nextCursor: hasMore && last ? encodeCursor(last.date, last.id) : null,
+    });
+  }
+  if (url.pathname === "/api/contacts/contact-1/invoices") {
+    const cursor = url.searchParams.get("cursor");
+    const cursorData = cursor
+      ? JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"))
+      : null;
+    const start = cursorData
+      ? invoices.findIndex((invoice) => invoice.id === cursorData.id) + 1
+      : 0;
+    const page = invoices.slice(start, start + 50);
+    const last = page.at(-1);
+    const hasMore = start + page.length < invoices.length;
+    return Response.json({
+      invoices: page,
+      nextCursor: hasMore && last
+        ? encodeCursor(last.invoiceDate, last.id)
+        : null,
+    });
+  }
+  if (/^\/api\/invoices\/invoice-\d{3}$/.test(url.pathname)) {
+    const id = url.pathname.split("/").pop();
+    return Response.json({ invoice: { id, items: [] } });
+  }
+  if (/^\/api\/invoices\/invoice-\d{3}\/revisions$/.test(url.pathname)) {
+    return Response.json({ revisions: [] });
+  }
+  if (url.pathname === "/api/products/needs-review") {
+    return Response.json({ lowStock: [], backorders: [] });
+  }
+  if (url.pathname === "/api/returns") {
+    return Response.json({ returns: [], nextCursor: null });
+  }
+  if (url.pathname === "/api/dashboard") return Response.json({});
+  if (url.pathname === "/api/reports") {
+    return Response.json({ monthlyPerformance: [] });
+  }
+  throw new Error(`Unexpected bootstrap request: ${url.pathname}${url.search}`);
+};
+
+Object.defineProperty(globalThis, "window", {
+  configurable: true,
+  value: browserWindow,
+});
+Object.defineProperty(globalThis, "fetch", {
+  configurable: true,
+  value: (...args) => browserWindow.fetch(...args),
+});
+
+const storage = await import("../src/lib/offline-storage.ts");
+const account = storage.getOfflineAccountKey(
+  "ledger-bootstrap-test-user",
+  "ledger-bootstrap-test-business",
+);
+
+test("multi-page ledger snapshot activates atomically and survives an interrupted refresh", async () => {
+  await storage.setOfflineUnlockCredential(
+    "ledger-bootstrap-test-user",
+    "ledger-bootstrap-test-business",
+    "local test password",
+  );
+  storage.configureOfflineWorkspace({
+    userId: "ledger-bootstrap-test-user",
+    businessId: "ledger-bootstrap-test-business",
+    businessName: "آزمایشی",
+  });
+  await storage.saveOfflineAuthorization(account, {
+    version: 1,
+    capturedAt: new Date().toISOString(),
+    userId: "ledger-bootstrap-test-user",
+    username: "test-user",
+    fullName: "Ledger Test Owner",
+    role: "BUSINESS_OWNER",
+    isActive: true,
+    businessId: "ledger-bootstrap-test-business",
+    businessName: "آزمایشی",
+    businessActive: true,
+    permissions: {
+      viewAccounting: true,
+      createOfflineRecords: true,
+      editFinancialRecords: false,
+      cancelFinancialRecords: false,
+      adjustInventory: false,
+      processReturns: false,
+      clearChecks: false,
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  await browserWindow.fetch("/api/categories");
+  await browserWindow.fetch(
+    "/api/reports?from=2025-01-01T00%3A00%3A00.000Z&to=2025-01-31T23%3A59%3A59.999Z",
+  );
+  categoryName = "active";
+  await storage.bootstrapOfflineWorkspace(account);
+  const active = await storage.getActiveOfflineWorkspace();
+  assert.equal(active.ledgerSnapshotFormatVersion, 2);
+  assert.ok(active.ledgerSnapshotGeneration);
+  assert.ok(active.ledgerSnapshotTimestamp);
+  assert.deepEqual(
+    await storage.getCachedEndpointCollection(account, "/api/categories", "categories"),
+    [{ id: "category-1", name: "active" }],
+    "endpoint collections must use the active Bootstrap generation, not older generic cache rows",
+  );
+
+  const before = await browserWindow.fetch(
+    "/api/contacts/contact-1/ledger?limit=50",
+  );
+  const beforeData = await before.json();
+  assert.equal(beforeData.entries[0].id, "entry-000");
+  assert.equal(beforeData.nextCursor, encodeCursor(ledgerEntries[49].date, "entry-049"));
+
+  const firstInvoicePage = await browserWindow.fetch(
+    "/api/contacts/contact-1/invoices?limit=50&settlement=all",
+  );
+  const firstInvoiceData = await firstInvoicePage.json();
+  assert.equal(firstInvoiceData.invoices.length, 50);
+  assert.ok(firstInvoiceData.nextCursor);
+
+  const invoiceDetail = await browserWindow.fetch("/api/invoices/invoice-000");
+  assert.equal((await invoiceDetail.json()).invoice.id, "invoice-000");
+
+  networkAvailable = true;
+  await browserWindow.fetch("/api/contacts/contact-1/ledger?limit=50");
+  networkAvailable = false;
+  for (const url of [
+    "/api/categories",
+    "/api/products/needs-review",
+    "/api/returns?type=ALL&limit=100",
+    "/api/reports?",
+  ]) {
+    const snapshotResponse = await browserWindow.fetch(url);
+    assert.equal(snapshotResponse.headers.get("X-Hirad-Offline-Cache"), "snapshot");
+  }
+  await assert.rejects(
+    browserWindow.fetch(
+      "/api/reports?from=2025-01-01T00%3A00%3A00.000Z&to=2025-01-31T23%3A59%3A59.999Z",
+    ),
+    /درخواست در حافظه آفلاین موجود نیست/,
+    "an old generic report response must not bypass the active Bootstrap generation",
+  );
+  const offlineLedger = await browserWindow.fetch(
+    "/api/contacts/contact-1/ledger?limit=50",
+  );
+  const offlineLedgerData = await offlineLedger.json();
+  assert.equal(offlineLedgerData.offlineComplete, true);
+  assert.equal(offlineLedgerData.offlineConsistencyVerified, false);
+  assert.equal(offlineLedgerData.offlineSnapshotGeneration, active.ledgerSnapshotGeneration);
+  assert.equal(offlineLedgerData.offlineSnapshotAt, active.ledgerSnapshotTimestamp);
+  assert.equal(offlineLedgerData.entries[0].id, "entry-000");
+
+  const secondLedgerPage = await browserWindow.fetch(
+    `/api/contacts/contact-1/ledger?limit=50&cursor=${encodeURIComponent(offlineLedgerData.nextCursor)}`,
+  );
+  const secondLedgerData = await secondLedgerPage.json();
+  assert.equal(secondLedgerData.offlineComplete, true);
+  assert.equal(secondLedgerData.offlineSnapshotGeneration, offlineLedgerData.offlineSnapshotGeneration);
+  assert.equal(secondLedgerData.offlineSnapshotAt, offlineLedgerData.offlineSnapshotAt);
+  assert.equal(secondLedgerData.entries.length, 1);
+
+  const secondInvoicePage = await browserWindow.fetch(
+    `/api/contacts/contact-1/invoices?limit=50&settlement=all&cursor=${encodeURIComponent(firstInvoiceData.nextCursor)}`,
+  );
+  const secondInvoiceData = await secondInvoicePage.json();
+  assert.equal(secondInvoiceData.offlineComplete, true, JSON.stringify(secondInvoiceData));
+  assert.equal(secondInvoiceData.offlineConsistencyVerified, false);
+  assert.equal(secondInvoiceData.invoices.length, 1);
+  assert.equal(secondInvoiceData.offlineSnapshotGeneration, active.ledgerSnapshotGeneration);
+
+  const offlineInvoiceDetail = await browserWindow.fetch("/api/invoices/invoice-000");
+  assert.equal((await offlineInvoiceDetail.json()).invoice.id, "invoice-000");
+
+  failLedgerRequest = true;
+  categoryName = "partial";
+  networkAvailable = true;
+  await assert.rejects(storage.bootstrapOfflineWorkspace(account), /Simulated interrupted bootstrap/);
+  const afterFailure = await storage.getActiveOfflineWorkspace();
+  assert.equal(afterFailure.ledgerSnapshotGeneration, active.ledgerSnapshotGeneration);
+  assert.equal(afterFailure.ledgerSnapshotTimestamp, active.ledgerSnapshotTimestamp);
+  assert.deepEqual(
+    await storage.getCachedEndpointCollection(account, "/api/categories", "categories"),
+    [{ id: "category-1", name: "active" }],
+    "a failed refresh must not expose candidate endpoint data over the previous generation",
+  );
+
+  storage.lockOfflineWorkspace(
+    "ledger-bootstrap-test-user",
+    "ledger-bootstrap-test-business",
+  );
+  assert.equal(storage.isOfflineWorkspaceUnlocked(account), false);
+  assert.equal(
+    await storage.verifyOfflineUnlockCredential(
+      "ledger-bootstrap-test-user",
+      "ledger-bootstrap-test-business",
+      "local test password",
+    ),
+    true,
+  );
+
+  networkAvailable = false;
+  const preservedLedger = await browserWindow.fetch(
+    "/api/contacts/contact-1/ledger?limit=50",
+  );
+  const preservedLedgerData = await preservedLedger.json();
+  assert.equal(preservedLedgerData.offlineComplete, true);
+  assert.equal(preservedLedgerData.offlineSnapshotGeneration, active.ledgerSnapshotGeneration);
+  assert.equal(preservedLedgerData.entries[0].id, "entry-000");
+  const preservedCategory = await browserWindow.fetch("/api/categories");
+  assert.deepEqual(await preservedCategory.json(), {
+    categories: [{ id: "category-1", name: "active" }],
+  });
+});

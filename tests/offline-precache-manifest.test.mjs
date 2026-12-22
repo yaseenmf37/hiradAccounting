@@ -225,3 +225,27 @@ test("runtime discovery rejects external and non-asset URLs", () => {
     null,
   );
 });
+
+test("runtime discovery extracts transitive JS chunk dependencies only", () => {
+  const source = awaitFileText();
+  const context = vm.createContext({ URL, globalThis: {} });
+  context.globalThis = context;
+  vm.runInContext(source, context);
+  const discovery = context.HiradOfflineAssetDiscovery;
+
+  assert.deepEqual(
+    Array.from(discovery.extractJsAssetUrls(
+      `
+        import("/_next/static/chunks/child.js");
+        const external = "https://cdn.example.com/external.js";
+        const relative = "static/chunks/dependency.js";
+      `,
+      "https://hirad.example/_next/static/chunks/parent.js",
+      "https://hirad.example",
+    )),
+    [
+      "/_next/static/chunks/child.js",
+      "/_next/static/chunks/dependency.js",
+    ],
+  );
+});

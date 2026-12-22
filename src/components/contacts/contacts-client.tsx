@@ -124,6 +124,10 @@ type LedgerInvoiceDetail = {
 };
 
 type LedgerData = {
+  offlineSnapshotAt?: string;
+  offlineSnapshotGeneration?: string;
+  offlineComplete?: boolean;
+  offlineConsistencyVerified?: boolean;
   customerCredit?: {
     availableAmount: string;
   };
@@ -159,6 +163,8 @@ type LedgerPrintData = {
   summary: LedgerData["summary"];
   customerCredit?: LedgerData["customerCredit"];
   entries: LedgerData["entries"];
+  offlineSnapshotAt?: string | null;
+  offlineComplete?: boolean;
 };
 
 const paymentMethodLabels: Record<string, string> = {
@@ -750,6 +756,18 @@ if (!response.ok) {
 if (!invoicesResponse.ok) {
   throw new Error(invoiceData.error || "دریافت فاکتورهای طرف حساب ناموفق بود.");
 }
+if (data.offlineIncomplete || invoiceData.offlineIncomplete) {
+  setLedgerError(
+    data.message ??
+      invoiceData.message ??
+      "اطلاعات دفتر حساب آفلاین کامل نیست؛ مانده قطعی قابل نمایش نیست.",
+  );
+  setLedgerData(null);
+  setLedgerInvoices([]);
+  setLedgerLoading(false);
+  setInvoiceLoading(false);
+  return;
+}
 
 setLedgerData(data);
 setLedgerInvoices(invoiceData.invoices ?? []);
@@ -782,6 +800,10 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
       let cursor: string | null = null;
       let summary: LedgerData["summary"] | null = null;
       let customerCredit: LedgerData["customerCredit"];
+      let offlineSnapshotAt: string | null = null;
+      let offlineSnapshotGeneration: string | null = null;
+      let offlineComplete: boolean | undefined;
+      let pageSource: "online" | "offline" | null = null;
 
       do {
         const params = new URLSearchParams({ limit: "50" });
@@ -797,6 +819,54 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
         if (!response.ok) {
           throw new Error(data.error || data.message || "دریافت دفتر حساب ناموفق بود.");
         }
+        if (data.offlineIncomplete) {
+          throw new Error(
+            data.message ??
+              "اطلاعات دفتر حساب آفلاین برای چاپ کامل نیست؛ چاپ ناموفق بود.",
+          );
+        }
+        const pageIsOffline = data.offlineComplete === true;
+        if (!navigator.onLine && !pageIsOffline) {
+          throw new Error(
+            "کامل بودن snapshot دفتر حساب آفلاین تأیید نشده است؛ چاپ انجام نشد.",
+          );
+        }
+        if (pageIsOffline && data.offlineConsistencyVerified !== true) {
+          throw new Error(
+            "سازگاری تراکنشی صفحات دفتر حساب آفلاین از سمت سرور تأیید نشده است؛ چاپ مسدود شد.",
+          );
+        }
+        const currentPageSource = pageIsOffline ? "offline" : "online";
+        if (pageSource && pageSource !== currentPageSource) {
+          throw new Error("منبع صفحات دفتر حساب در زمان آماده‌سازی چاپ تغییر کرد.");
+        }
+        pageSource = currentPageSource;
+        if (pageIsOffline) {
+          if (
+            typeof data.offlineSnapshotGeneration !== "string" ||
+            !data.offlineSnapshotGeneration ||
+            typeof data.offlineSnapshotAt !== "string" ||
+            !Number.isFinite(Date.parse(data.offlineSnapshotAt))
+          ) {
+            throw new Error("شناسه یا زمان snapshot دفتر حساب برای چاپ معتبر نیست.");
+          }
+          if (
+            offlineSnapshotGeneration &&
+            offlineSnapshotGeneration !== data.offlineSnapshotGeneration
+          ) {
+            throw new Error("نسل صفحات دفتر حساب برای چاپ یکسان نیست.");
+          }
+          if (
+            offlineSnapshotAt &&
+            offlineSnapshotAt !== data.offlineSnapshotAt
+          ) {
+            throw new Error("زمان snapshot صفحات دفتر حساب برای چاپ یکسان نیست.");
+          }
+          offlineSnapshotGeneration = data.offlineSnapshotGeneration;
+          offlineSnapshotAt =
+            data.offlineSnapshotAt;
+          offlineComplete = true;
+        }
         if (
           !Array.isArray(data.entries) ||
           !data.summary ||
@@ -811,6 +881,12 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
       } while (cursor);
 
       if (!summary) throw new Error("خلاصه دفتر حساب برای چاپ دریافت نشد.");
+      if (
+        pageSource === "offline" &&
+        (!offlineComplete || !offlineSnapshotAt || !offlineSnapshotGeneration)
+      ) {
+        throw new Error("کامل بودن snapshot دفتر حساب برای چاپ اثبات نشد.");
+      }
       setLedgerPrintData({
         contact: ledgerContact,
         startDate,
@@ -818,6 +894,8 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
         summary,
         customerCredit,
         entries,
+        offlineSnapshotAt,
+        offlineComplete,
       });
     } catch (error) {
       setLedgerPrintError(
@@ -852,6 +930,12 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
       const data = await response.json();
       if (!response.ok) {
         throw new Error(data.error || "دریافت فاکتورهای طرف حساب ناموفق بود.");
+      }
+      if (data.offlineIncomplete) {
+        throw new Error(
+          data.message ??
+            "اطلاعات فاکتورهای طرف حساب آفلاین کامل نیست.",
+        );
       }
       setLedgerInvoices((current) => [...current, ...(data.invoices ?? [])]);
       setInvoiceNextCursor(data.nextCursor ?? null);
@@ -889,6 +973,12 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
         if (!response.ok) {
           throw new Error(data.error || "اعمال فیلتر فاکتورها ناموفق بود.");
         }
+        if (data.offlineIncomplete) {
+          throw new Error(
+            data.message ??
+              "اطلاعات فاکتورهای طرف حساب آفلاین کامل نیست.",
+          );
+        }
         setLedgerInvoices(data.invoices ?? []);
         setInvoiceNextCursor(data.nextCursor ?? null);
       } catch (err) {
@@ -908,6 +998,11 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
       const data = await response.json();
       if (!response.ok) {
         throw new Error(data.message || data.error || "دریافت جزئیات فاکتور ناموفق بود.");
+      }
+      if (data.offlineIncomplete) {
+        throw new Error(
+          data.message ?? "جزئیات فاکتور در snapshot کامل آفلاین موجود نیست.",
+        );
       }
       setLedgerInvoiceDetail({
         ...data.invoice,
@@ -1450,6 +1545,12 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
           <div className="rounded-xl border border-[#293642] bg-[#111b24] p-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-slate-400">مانده</p>
+              {ledgerData.offlineSnapshotAt && (
+                <p className="text-[11px] text-amber-300">
+                  آفلاین · آخرین دریافت کامل: {new Date(ledgerData.offlineSnapshotAt).toLocaleString("fa-IR")}
+                  {" "}— تغییرات پس از دریافت یا هم‌زمان بین درخواست‌ها ممکن است منعکس نشده باشد.
+                </p>
+              )}
               <button
                 type="button"
                 onClick={() => void printLedger()}
@@ -1789,6 +1890,18 @@ ledgerPaging.setNextCursor(data.nextCursor ?? null);
       <p><strong>بازه:</strong> {ledgerPrintData.startDate ?? "ابتدا"} تا {ledgerPrintData.endDate ?? "امروز"}</p>
       <p><strong>واحد پول:</strong> {currencyUnit === "TOMAN" ? "تومان" : "ریال"}</p>
       <p><strong>تاریخ چاپ:</strong> {formatInvoiceDate(new Date())}</p>
+      {ledgerPrintData.offlineComplete === true && (
+        <p>
+          <strong>نوع گزارش:</strong>{" "}
+          دریافت آفلاین تکمیل‌شده
+          {" — "}
+          زمان تکمیل دریافت:{" "}
+          {ledgerPrintData.offlineSnapshotAt
+            ? new Date(ledgerPrintData.offlineSnapshotAt).toLocaleString("fa-IR")
+            : "نامشخص"}
+          {" — ممکن است تغییرات پس از دریافت یا تغییرات هم‌زمان بین درخواست‌ها را شامل نشود."}
+        </p>
+      )}
     </div>
     <div className="print-ledger-summary">
       <p><strong>مانده اول دوره:</strong> {formatLedgerAmount(ledgerPrintData.summary.openingBalance)}</p>

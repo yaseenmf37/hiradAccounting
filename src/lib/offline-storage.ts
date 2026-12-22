@@ -1,5 +1,12 @@
 "use client";
 
+import {
+  buildOfflineLedgerResponse,
+  buildOfflineContactInvoicesResponse,
+  validateOfflineLedgerPageChain,
+  validateOfflineContactInvoicePageChain,
+} from "@/lib/offline-ledger";
+
 const DATABASE_NAME = "hirad-offline";
 const DATABASE_VERSION = 5;
 const RESPONSE_STORE = "responses";
@@ -85,6 +92,7 @@ export type CachedApiResponse = {
   iv: ArrayBuffer;
   ciphertext: ArrayBuffer;
   savedAt: string;
+  snapshotGeneration?: string;
 };
 
 export type DecryptedCachedApiResponse = CachedApiResponse & {
@@ -101,6 +109,10 @@ export type OfflineWorkspace = {
   lastSnapshotAt?: string | null;
   lastSnapshotError?: string | null;
   lastSuccessfulSyncAt?: string | null;
+  ledgerSnapshotGeneration?: string | null;
+  ledgerSnapshotTimestamp?: string | null;
+  ledgerSnapshotFormatVersion?: number;
+  ledgerSnapshotCandidateGeneration?: string | null;
   authorization?: OfflineAuthorizationSnapshot;
 };
 
@@ -867,7 +879,8 @@ async function saveResponse(
   account: string,
   url: string,
   payload: unknown,
-  responseSize: number
+  responseSize: number,
+  snapshotGeneration?: string,
 ) {
   if (responseSize > MAX_RESPONSE_BYTES) {
     throw new Error(`Offline response exceeds the ${MAX_RESPONSE_BYTES}-byte storage limit.`);
@@ -889,6 +902,14 @@ async function saveResponse(
     "readwrite"
   );
   const savedAt = new Date().toISOString();
+  const cachedResponse: CachedApiResponse = {
+    key: `${account}|${url}`,
+    accountKey: account,
+    url,
+    iv: iv.buffer,
+    ciphertext,
+    savedAt,
+  };
   const keyRequest = transaction.objectStore(KEY_STORE).get(account);
   await new Promise<void>((resolve, reject) => {
     let callbackError: unknown;
@@ -922,14 +943,16 @@ async function saveResponse(
       }
 
       try {
-        transaction.objectStore(RESPONSE_STORE).put({
-          key: `${account}|${url}`,
-          accountKey: account,
-          url,
-          iv: iv.buffer,
-          ciphertext,
-          savedAt,
-        } satisfies CachedApiResponse);
+        const responseStore = transaction.objectStore(RESPONSE_STORE);
+        if (snapshotGeneration) {
+          responseStore.put({
+            ...cachedResponse,
+            key: snapshotResponseKey(account, snapshotGeneration, url),
+            snapshotGeneration,
+          } satisfies CachedApiResponse);
+        } else {
+          responseStore.put(cachedResponse);
+        }
         const workspaceRequest = transaction
           .objectStore(WORKSPACE_STORE)
           .get(ACTIVE_WORKSPACE_KEY);
@@ -959,6 +982,10 @@ async function saveResponse(
   window.dispatchEvent(new Event("hirad-offline-storage-ready"));
 }
 
+function snapshotResponseKey(account: string, generation: string, url: string) {
+  return `${account}|snapshot|${generation}|${url}`;
+}
+
 async function findResponse(account: string, url: string) {
   const database = await openDatabase();
   const transaction = database.transaction(RESPONSE_STORE, "readonly");
@@ -979,6 +1006,32 @@ async function findResponse(account: string, url: string) {
   } satisfies DecryptedCachedApiResponse;
 }
 
+async function findSnapshotResponse(
+  account: string,
+  generation: string,
+  url: string,
+) {
+  const database = await openDatabase();
+  const transaction = database.transaction(RESPONSE_STORE, "readonly");
+  const cached = (await requestResult(
+    transaction.objectStore(RESPONSE_STORE).get(
+      snapshotResponseKey(account, generation, url),
+    ),
+  )) as CachedApiResponse | undefined;
+  if (!cached || cached.snapshotGeneration !== generation) return undefined;
+
+  const key = await getAccountEncryptionKey(account);
+  const plaintext = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: new Uint8Array(cached.iv) },
+    key,
+    cached.ciphertext,
+  );
+  return {
+    ...cached,
+    payload: JSON.parse(new TextDecoder().decode(plaintext)) as unknown,
+  } satisfies DecryptedCachedApiResponse;
+}
+
 function getAccountEncryptionKey(account: string): Promise<CryptoKey> {
   const cachedKey = encryptionKeys.get(account);
   if (!unlockedAccounts.has(account) || !cachedKey) {
@@ -989,6 +1042,407 @@ function getAccountEncryptionKey(account: string): Promise<CryptoKey> {
 
 export function isOfflineWorkspaceUnlocked(account: string) {
   return unlockedAccounts.has(account) && encryptionKeys.has(account);
+}
+
+function decodeCursorJson(rawCursor: string | null) {
+  if (!rawCursor) return null;
+  try {
+    const padded = rawCursor.replace(/-/g, "+").replace(/_/g, "/").padEnd(
+      Math.ceil(rawCursor.length / 4) * 4,
+      "=",
+    );
+    return JSON.parse(atob(padded)) as { date?: unknown; id?: unknown };
+  } catch {
+    return null;
+  }
+}
+
+export async function getOfflineLedgerFallback(
+  account: string,
+  url: URL,
+) {
+  const match = url.pathname.match(/^\/api\/contacts\/([^/]+)\/ledger$/);
+  if (!match) return null;
+  const contactId = decodeURIComponent(match[1]);
+  const workspace = await getActiveOfflineWorkspace();
+  if (!workspace || !hasCompleteLedgerSnapshot(workspace, account)) {
+    return {
+      offlineIncomplete: true,
+      message: "اطلاعات دفتر حساب آفلاین کامل نیست؛ گردش حساب قطعی قابل نمایش نیست.",
+    };
+  }
+
+  const responses = await getCachedApiResponses(account);
+  const ledgerPages: Array<{
+    cursor: string | null;
+    nextCursor: string | null;
+    payload: unknown;
+    generation: string | null;
+  }> = [];
+  const seenUrls = new Set<string>();
+  for (const response of responses) {
+    const responseUrl = new URL(response.url, window.location.origin);
+    if (
+      responseUrl.pathname !== `/api/contacts/${encodeURIComponent(contactId)}/ledger`
+    ) {
+      continue;
+    }
+    if (
+      response.snapshotGeneration !== workspace.ledgerSnapshotGeneration ||
+      response.key !== snapshotResponseKey(
+        account,
+        workspace.ledgerSnapshotGeneration!,
+        response.url,
+      )
+    ) continue;
+    const params = responseUrl.searchParams;
+    if (
+      params.has("startDate") ||
+      params.has("endDate") ||
+      params.get("limit") !== "50"
+    ) continue;
+    const cursor = params.get("cursor");
+    if (seenUrls.has(responseUrl.pathname + responseUrl.search)) continue;
+    seenUrls.add(responseUrl.pathname + responseUrl.search);
+    if (!response.payload || typeof response.payload !== "object" || Array.isArray(response.payload)) {
+      return {
+        offlineIncomplete: true,
+        message: "اطلاعات صفحه دفتر حساب آفلاین نامعتبر است.",
+      };
+    }
+    const payload = response.payload as {
+      contact?: unknown;
+      entries?: unknown;
+      nextCursor?: unknown;
+      summary?: unknown;
+      customerCredit?: unknown;
+    };
+    if (
+      !Array.isArray(payload.entries) ||
+      !payload.summary ||
+      typeof payload.summary !== "object" ||
+      (payload.nextCursor !== null &&
+        typeof payload.nextCursor !== "string")
+    ) {
+      return {
+        offlineIncomplete: true,
+        message: "اطلاعات صفحه دفتر حساب آفلاین ناقص است.",
+      };
+    }
+    const summary = payload.summary as { transactionCount?: unknown };
+    if (payload.entries.length === 0) {
+      if (
+        typeof summary.transactionCount !== "number" ||
+        summary.transactionCount !== 0
+      ) {
+        return {
+          offlineIncomplete: true,
+          message: "صفحه خالی دفتر حساب آفلاین با خلاصه نامعتبر دارد.",
+        };
+      }
+    }
+    ledgerPages.push({
+      cursor,
+      nextCursor: payload.nextCursor as string | null,
+      payload,
+      generation: typeof response.snapshotGeneration === "string"
+        ? response.snapshotGeneration
+        : null,
+    });
+  }
+
+  if (ledgerPages.length === 0) {
+    return {
+      offlineIncomplete: true,
+      message: "اطلاعات دفتر حساب آفلاین کامل نیست؛ گردش حساب قطعی قابل نمایش نیست.",
+    };
+  }
+  const firstPages = ledgerPages.filter((page) => page.cursor === null);
+  if (firstPages.length !== 1) {
+    return {
+      offlineIncomplete: true,
+      message: "صفحه اول دفتر حساب آفلاین پیدا نشد یا تکراری است.",
+    };
+  }
+  const cursorCounts = new Map<string, number>();
+  for (const page of ledgerPages) {
+    if (!page.cursor) continue;
+    cursorCounts.set(page.cursor, (cursorCounts.get(page.cursor) ?? 0) + 1);
+  }
+  for (const [cursor, count] of cursorCounts) {
+    if (count !== 1) {
+      return {
+        offlineIncomplete: true,
+        message: `صفحه تکراری cursor دفتر حساب آفلاین وجود دارد: ${cursor}`,
+      };
+    }
+  }
+  const chainValidation = validateOfflineLedgerPageChain(
+    ledgerPages.map((page) => ({
+      cursor: page.cursor,
+      nextCursor: page.nextCursor,
+      entries:
+        ((page.payload as { entries?: unknown }).entries as unknown[]) ?? [],
+      transactionCount:
+        (page.payload as { summary?: { transactionCount?: unknown } }).summary
+          ?.transactionCount,
+    })),
+    {
+      pageSize: 50,
+      requireTransactionCount: true,
+      requireCanonicalEntries: true,
+    },
+  );
+  if (!chainValidation.complete) {
+    return {
+      offlineIncomplete: true,
+      message: chainValidation.message,
+    };
+  }
+
+  const orderedPayloads: unknown[] = [];
+  let cursor: string | null = null;
+  let finalPageReached = false;
+  let guard = 0;
+  const seenCursors = new Set<string>();
+  while (!finalPageReached) {
+    if (++guard > 2000) {
+      return {
+        offlineIncomplete: true,
+        message: "زنجیره صفحه‌بندی دفتر حساب آفلاین نامعتبر است.",
+      };
+    }
+    const page = ledgerPages.find((candidate) => candidate.cursor === cursor);
+    if (!page) {
+      return {
+        offlineIncomplete: true,
+        message: "یک یا چند صفحه دفتر حساب آفلاین موجود نیست.",
+      };
+    }
+    if (cursor && seenCursors.has(cursor)) {
+      return {
+        offlineIncomplete: true,
+        message: "زنجیره cursor دفتر حساب آفلاین تکراری است.",
+      };
+    }
+    if (cursor) seenCursors.add(cursor);
+    orderedPayloads.push(page.payload);
+    if (page.nextCursor === null) {
+      finalPageReached = true;
+      continue;
+    }
+    cursor = page.nextCursor;
+  }
+
+  const seenEntryIds = new Set<string>();
+  let expectedAvailableCredit: string | null = null;
+  for (const payload of orderedPayloads) {
+    const pagePayload = payload as {
+      contact?: unknown;
+      entries?: unknown;
+      customerCredit?: unknown;
+    };
+    if (
+      !pagePayload.contact ||
+      typeof pagePayload.contact !== "object" ||
+      Array.isArray(pagePayload.contact) ||
+      (pagePayload.contact as { id?: unknown }).id !== contactId ||
+      !pagePayload.customerCredit ||
+      typeof pagePayload.customerCredit !== "object" ||
+      Array.isArray(pagePayload.customerCredit) ||
+      typeof (pagePayload.customerCredit as { availableAmount?: unknown })
+        .availableAmount !== "string"
+    ) {
+      return {
+        offlineIncomplete: true,
+        message: "اطلاعات دفتر حساب برای طرف حساب نامعتبر است.",
+      };
+    }
+    const availableCredit = (
+      pagePayload.customerCredit as { availableAmount: string }
+    ).availableAmount;
+    try {
+      if (BigInt(availableCredit) < 0n) throw new Error("negative available credit");
+    } catch {
+      return {
+        offlineIncomplete: true,
+        message: "مانده اعتبار مشتری در snapshot آفلاین نامعتبر است.",
+      };
+    }
+    if (
+      expectedAvailableCredit !== null &&
+      expectedAvailableCredit !== availableCredit
+    ) {
+      return {
+        offlineIncomplete: true,
+        message: "مانده اعتبار مشتری در صفحات snapshot یکسان نیست.",
+      };
+    }
+    expectedAvailableCredit = availableCredit;
+    for (const entry of pagePayload.entries as unknown[]) {
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        Array.isArray(entry) ||
+        typeof (entry as { id?: unknown }).id !== "string" ||
+        typeof (entry as { signedAmount?: unknown }).signedAmount !== "string"
+      ) {
+        return {
+          offlineIncomplete: true,
+          message: "اطلاعات اثر حسابداری در snapshot آفلاین ناقص است.",
+        };
+      }
+      const id = (entry as { id: string }).id;
+      if (seenEntryIds.has(id)) {
+        return {
+          offlineIncomplete: true,
+          message: "ردیف تکراری در snapshot دفتر حساب آفلاین وجود دارد.",
+        };
+      }
+      seenEntryIds.add(id);
+    }
+  }
+
+  const limit = Number(url.searchParams.get("limit") ?? "50");
+  const ledger = buildOfflineLedgerResponse(orderedPayloads, {
+    contactId,
+    limit: Number.isInteger(limit) && limit >= 1 && limit <= 100 ? limit : 50,
+    startDate: url.searchParams.get("startDate"),
+    endDate: url.searchParams.get("endDate"),
+    cursor: url.searchParams.get("cursor"),
+  });
+  if ("offlineIncomplete" in ledger) return ledger;
+  return {
+    ...ledger,
+    offlineSnapshotGeneration: workspace.ledgerSnapshotGeneration,
+    offlineSnapshotAt: workspace.ledgerSnapshotTimestamp ?? null,
+    offlineComplete: true,
+    offlineConsistencyVerified: false,
+  };
+}
+
+export async function getOfflineContactInvoicesFallback(
+  account: string,
+  url: URL,
+) {
+  const match = url.pathname.match(/^\/api\/contacts\/([^/]+)\/invoices$/);
+  if (!match) return null;
+  const contactId = decodeURIComponent(match[1]);
+  const workspace = await getActiveOfflineWorkspace();
+  if (!workspace || !hasCompleteLedgerSnapshot(workspace, account)) {
+    return {
+      offlineIncomplete: true,
+      message: "اطلاعات فاکتورهای طرف حساب آفلاین کامل نیست.",
+    };
+  }
+
+  const responses = await getCachedApiResponses(account);
+  const pages: Array<{
+    cursor: string | null;
+    nextCursor: string | null;
+    payload: unknown;
+    generation: string | null;
+  }> = [];
+  for (const response of responses) {
+    const responseUrl = new URL(response.url, window.location.origin);
+    if (
+      responseUrl.pathname !==
+      `/api/contacts/${encodeURIComponent(contactId)}/invoices`
+    ) {
+      continue;
+    }
+    if (
+      response.snapshotGeneration !== workspace.ledgerSnapshotGeneration ||
+      response.key !== snapshotResponseKey(
+        account,
+        workspace.ledgerSnapshotGeneration!,
+        response.url,
+      )
+    ) continue;
+    const params = responseUrl.searchParams;
+    if (
+      params.has("startDate") ||
+      params.has("endDate") ||
+      params.get("settlement") !== "all" ||
+      params.get("limit") !== "50"
+    ) continue;
+    if (!response.payload || typeof response.payload !== "object" || Array.isArray(response.payload)) {
+      return {
+        offlineIncomplete: true,
+        message: "اطلاعات صفحه فاکتورهای طرف حساب آفلاین نامعتبر است.",
+      };
+    }
+    const payload = response.payload as {
+      invoices?: unknown;
+      nextCursor?: unknown;
+    };
+    if (
+      !Array.isArray(payload.invoices) ||
+      (payload.nextCursor !== null && typeof payload.nextCursor !== "string")
+    ) {
+      return {
+        offlineIncomplete: true,
+        message: "اطلاعات فاکتورهای طرف حساب آفلاین ناقص است.",
+      };
+    }
+    pages.push({
+      cursor: responseUrl.searchParams.get("cursor"),
+      nextCursor: payload.nextCursor as string | null,
+      payload,
+      generation: typeof response.snapshotGeneration === "string"
+        ? response.snapshotGeneration
+        : null,
+    });
+  }
+
+  if (pages.filter((page) => page.cursor === null).length !== 1) {
+    return {
+      offlineIncomplete: true,
+      message: "صفحه اول فاکتورهای طرف حساب آفلاین پیدا نشد یا تکراری است.",
+    };
+  }
+  const invoiceChainValidation = validateOfflineContactInvoicePageChain(
+    pages.map((page) => ({
+      cursor: page.cursor,
+      nextCursor: page.nextCursor,
+      invoices: (page.payload as { invoices: unknown[] }).invoices,
+    })),
+    50,
+  );
+  if (!invoiceChainValidation.complete || !invoiceChainValidation.pages) {
+    return {
+      offlineIncomplete: true,
+      message: invoiceChainValidation.message,
+    };
+  }
+  const orderedPayloads = invoiceChainValidation.pages.map((page) =>
+    pages.find(
+      (candidate) =>
+        candidate.cursor === page.cursor &&
+        candidate.nextCursor === page.nextCursor,
+    )!.payload,
+  );
+  const limit = Number(url.searchParams.get("limit") ?? "50");
+  const safeLimit = Number.isInteger(limit) && limit >= 1 && limit <= 100 ? limit : 50;
+  const settlement = url.searchParams.get("settlement");
+  const invoiceResponse = buildOfflineContactInvoicesResponse(orderedPayloads, {
+    limit: safeLimit,
+    settlement:
+      settlement === "settled" || settlement === "outstanding"
+        ? settlement
+        : "all",
+    startDate: url.searchParams.get("startDate"),
+    endDate: url.searchParams.get("endDate"),
+    cursor: url.searchParams.get("cursor"),
+  });
+  if ("offlineIncomplete" in invoiceResponse) return invoiceResponse;
+  return {
+    ...invoiceResponse,
+    offlineSnapshotGeneration: workspace.ledgerSnapshotGeneration,
+    offlineSnapshotAt: workspace.ledgerSnapshotTimestamp ?? null,
+    offlineComplete: true,
+    offlineConsistencyVerified: false,
+  };
 }
 
 export function getOfflineAuthorization(account: string) {
@@ -1079,6 +1533,44 @@ function notifyOfflineWorkspaceUnlocked(account: string) {
   }));
 }
 
+function hasCompleteLedgerSnapshot(
+  workspace: OfflineWorkspace | null,
+  account: string,
+) {
+  if (
+    !workspace ||
+    workspace.accountKey !== account ||
+    workspace.ledgerSnapshotFormatVersion !== 2 ||
+    typeof workspace.ledgerSnapshotGeneration !== "string" ||
+    !workspace.ledgerSnapshotGeneration ||
+    typeof workspace.ledgerSnapshotTimestamp !== "string"
+  ) {
+    return false;
+  }
+  const timestamp = Date.parse(workspace.ledgerSnapshotTimestamp);
+  return Number.isFinite(timestamp) && timestamp <= Date.now();
+}
+
+function isBootstrapManagedApiPath(pathname: string) {
+  return (
+    pathname === "/api/categories" ||
+    pathname === "/api/contacts" ||
+    pathname === "/api/invoices" ||
+    pathname === "/api/payments" ||
+    pathname === "/api/expenses" ||
+    pathname === "/api/backorders" ||
+    pathname === "/api/products" ||
+    pathname === "/api/products/needs-review" ||
+    pathname === "/api/dashboard" ||
+    pathname === "/api/reports" ||
+    pathname === "/api/returns" ||
+    /^\/api\/contacts\/[^/]+\/(?:ledger|invoices)$/.test(pathname) ||
+    /^\/api\/invoices\/[^/]+(?:\/revisions)?$/.test(pathname) ||
+    /^\/api\/products\/[^/]+(?:\/movements)?$/.test(pathname) ||
+    /^\/api\/returns\/[^/]+$/.test(pathname)
+  );
+}
+
 export function configureOfflineWorkspace(
   workspace: Omit<OfflineWorkspace, "accountKey" | "lastOnlineAt" | "authorization">,
 ) {
@@ -1112,7 +1604,129 @@ export function configureOfflineWorkspace(
       if (error instanceof Error && error.name === "AbortError") throw error;
       notifyNetworkAvailability(false);
       try {
-        const cached = isOfflineWorkspaceUnlocked(account)
+        if (isOfflineWorkspaceUnlocked(account)) {
+          const ledgerRequest =
+            /^\/api\/contacts\/[^/]+\/ledger$/.test(url.pathname);
+          const invoiceRequest =
+            /^\/api\/contacts\/[^/]+\/invoices$/.test(url.pathname);
+          const invoiceDetailMatch =
+            url.pathname.match(/^\/api\/invoices\/([^/]+)$/);
+          const workspace = await getActiveOfflineWorkspace();
+
+          if (ledgerRequest) {
+            const ledgerFallback = await getOfflineLedgerFallback(account, url);
+            if (ledgerFallback) {
+              return Response.json(ledgerFallback, {
+                status: 200,
+                headers: {
+                  "X-Hirad-Offline-Cache": "fallback",
+                  ...(ledgerFallback.offlineIncomplete
+                    ? { "X-Hirad-Offline-Incomplete": "true" }
+                    : {}),
+                },
+              });
+            }
+          }
+
+          if (invoiceRequest) {
+            const invoiceFallback = await getOfflineContactInvoicesFallback(account, url);
+            if (invoiceFallback) {
+              return Response.json(invoiceFallback, {
+                status: 200,
+                headers: {
+                  "X-Hirad-Offline-Cache": "fallback",
+                  ...(invoiceFallback.offlineIncomplete
+                    ? { "X-Hirad-Offline-Incomplete": "true" }
+                    : {}),
+                },
+              });
+            }
+          }
+
+          if (invoiceDetailMatch) {
+            if (!workspace || !hasCompleteLedgerSnapshot(workspace, account)) {
+              return Response.json({
+                offlineIncomplete: true,
+                message: "جزئیات فاکتور در snapshot کامل آفلاین موجود نیست.",
+              }, {
+                status: 200,
+                headers: {
+                  "X-Hirad-Offline-Cache": "unverified",
+                  "X-Hirad-Offline-Incomplete": "true",
+                },
+              });
+            }
+            const cachedDetail = await findSnapshotResponse(
+              account,
+              workspace!.ledgerSnapshotGeneration!,
+              url.pathname + url.search,
+            );
+            const invoice =
+              cachedDetail?.payload &&
+              typeof cachedDetail.payload === "object" &&
+              !Array.isArray(cachedDetail.payload)
+                ? (cachedDetail.payload as { invoice?: unknown }).invoice
+                : null;
+            if (
+              cachedDetail &&
+              invoice &&
+              typeof invoice === "object" &&
+              !Array.isArray(invoice) &&
+              (invoice as { id?: unknown }).id ===
+                decodeURIComponent(invoiceDetailMatch[1])
+            ) {
+              return Response.json(cachedDetail.payload, {
+                status: 200,
+                headers: { "X-Hirad-Offline-Cache": "snapshot" },
+              });
+            }
+            return Response.json({
+              offlineIncomplete: true,
+              message: "جزئیات فاکتور در snapshot کامل آفلاین موجود نیست.",
+            }, {
+              status: 200,
+              headers: {
+                "X-Hirad-Offline-Cache": "unverified",
+                "X-Hirad-Offline-Incomplete": "true",
+              },
+            });
+          }
+
+          if (ledgerRequest || invoiceRequest) {
+            return Response.json({
+              offlineIncomplete: true,
+              message: "اطلاعات دفتر حساب آفلاین کامل و قابل تأیید نیست.",
+            }, {
+              status: 200,
+              headers: {
+                "X-Hirad-Offline-Cache": "unverified",
+                "X-Hirad-Offline-Incomplete": "true",
+              },
+            });
+          }
+
+          if (hasCompleteLedgerSnapshot(workspace, account)) {
+            const snapshotResponse = await findSnapshotResponse(
+              account,
+              workspace!.ledgerSnapshotGeneration!,
+              url.pathname + url.search,
+            );
+            if (snapshotResponse) {
+              return Response.json(snapshotResponse.payload, {
+                status: 200,
+                headers: { "X-Hirad-Offline-Cache": "snapshot" },
+              });
+            }
+          }
+        }
+
+        const activeWorkspace = isOfflineWorkspaceUnlocked(account)
+          ? await getActiveOfflineWorkspace()
+          : null;
+        const activeSnapshotManagesPath =
+          hasCompleteLedgerSnapshot(activeWorkspace, account) &&
+          isBootstrapManagedApiPath(url.pathname);
+        const cached = isOfflineWorkspaceUnlocked(account) && !activeSnapshotManagesPath
           ? await findResponse(account, url.pathname + url.search)
           : null;
         if (cached) {
@@ -1186,6 +1800,13 @@ export function configureOfflineWorkspace(
           ? {
               snapshotStatus: previous.snapshotStatus,
               lastSnapshotAt: previous.lastSnapshotAt,
+              lastSnapshotError: previous.lastSnapshotError,
+              lastSuccessfulSyncAt: previous.lastSuccessfulSyncAt,
+              ledgerSnapshotGeneration: previous.ledgerSnapshotGeneration,
+              ledgerSnapshotTimestamp: previous.ledgerSnapshotTimestamp,
+              ledgerSnapshotFormatVersion: previous.ledgerSnapshotFormatVersion,
+              ledgerSnapshotCandidateGeneration:
+                previous.ledgerSnapshotCandidateGeneration,
             }
           : {}),
       } satisfies OfflineWorkspace & { key: string });
@@ -1273,6 +1894,117 @@ export async function setOfflineLastSuccessfulSync(account: string) {
   window.dispatchEvent(new Event("hirad-offline-sync-succeeded"));
 }
 
+async function beginLedgerSnapshotGeneration(account: string) {
+  const generation = crypto.randomUUID();
+  const database = await openDatabase();
+  const transaction = database.transaction(WORKSPACE_STORE, "readwrite");
+  const store = transaction.objectStore(WORKSPACE_STORE);
+  const request = store.get(ACTIVE_WORKSPACE_KEY);
+  request.onsuccess = () => {
+    const workspace = request.result as
+      | (OfflineWorkspace & { key: string })
+      | undefined;
+    if (!workspace || workspace.accountKey !== account) return;
+    store.put({
+      ...workspace,
+      snapshotStatus: "pending",
+      ledgerSnapshotCandidateGeneration: generation,
+      lastSnapshotError: null,
+    });
+  };
+  await new Promise<void>((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () =>
+      reject(transaction.error ?? new Error("شروع snapshot دفتر حساب ناموفق بود."));
+    transaction.onabort = () =>
+      reject(transaction.error ?? new Error("شروع snapshot دفتر حساب لغو شد."));
+  });
+  const workspace = await getActiveOfflineWorkspace();
+  if (
+    workspace?.accountKey !== account ||
+    workspace.ledgerSnapshotCandidateGeneration !== generation
+  ) {
+    throw new Error("شروع snapshot دفتر حساب با اجرای هم‌زمان جایگزین شد.");
+  }
+  return generation;
+}
+
+async function publishLedgerSnapshot(account: string, generation: string) {
+  const database = await openDatabase();
+  const transaction = database.transaction(WORKSPACE_STORE, "readwrite");
+  const store = transaction.objectStore(WORKSPACE_STORE);
+  const request = store.get(ACTIVE_WORKSPACE_KEY);
+  request.onsuccess = () => {
+    const workspace = request.result as
+      | (OfflineWorkspace & { key: string })
+      | undefined;
+    if (
+      workspace?.accountKey !== account ||
+      workspace.ledgerSnapshotCandidateGeneration !== generation
+    ) {
+      try {
+        transaction.abort();
+      } catch {
+        // The transaction may already have completed or aborted.
+      }
+      return;
+    }
+    const capturedAt = new Date().toISOString();
+    store.put({
+      ...workspace,
+      snapshotStatus: "complete",
+      lastSnapshotAt: capturedAt,
+      lastSnapshotError: null,
+      ledgerSnapshotGeneration: generation,
+      ledgerSnapshotTimestamp: capturedAt,
+      ledgerSnapshotFormatVersion: 2,
+      ledgerSnapshotCandidateGeneration: null,
+    });
+  };
+  await new Promise<void>((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () =>
+      reject(transaction.error ?? new Error("انتشار snapshot دفتر حساب ناموفق بود."));
+    transaction.onabort = () =>
+      reject(transaction.error ?? new Error("انتشار snapshot دفتر حساب لغو شد."));
+  });
+  window.dispatchEvent(new Event("hirad-offline-snapshot-updated"));
+}
+
+async function failLedgerSnapshotGeneration(
+  account: string,
+  generation: string,
+  message: string,
+) {
+  const database = await openDatabase();
+  const transaction = database.transaction(WORKSPACE_STORE, "readwrite");
+  const store = transaction.objectStore(WORKSPACE_STORE);
+  const request = store.get(ACTIVE_WORKSPACE_KEY);
+  request.onsuccess = () => {
+    const workspace = request.result as
+      | (OfflineWorkspace & { key: string })
+      | undefined;
+    if (
+      workspace?.accountKey !== account ||
+      workspace.ledgerSnapshotCandidateGeneration !== generation
+    ) return;
+    store.put({
+      ...workspace,
+      snapshotStatus: "error",
+      lastSnapshotError: message,
+      ledgerSnapshotCandidateGeneration: null,
+    });
+  };
+  await new Promise<void>((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () =>
+      reject(transaction.error ?? new Error("ذخیره خطای snapshot ناموفق بود."));
+    transaction.onabort = () =>
+      reject(transaction.error ?? new Error("ذخیره خطای snapshot لغو شد."));
+  });
+  window.dispatchEvent(new Event("hirad-offline-snapshot-updated"));
+}
+
 export async function bootstrapOfflineWorkspace(account: string) {
   if (!isOfflineWorkspaceUnlocked(account)) return;
   const activeRun = workspaceBootstrapRuns.get(account);
@@ -1291,10 +2023,13 @@ export async function bootstrapOfflineWorkspace(account: string) {
 
 async function performWorkspaceBootstrap(account: string) {
   if (!isOfflineWorkspaceUnlocked(account)) return;
+  const generation = await beginLedgerSnapshotGeneration(account);
   const invoiceIds = new Set<string>();
+  const invoiceDetailsFetched = new Set<string>();
   const contactIds = new Set<string>();
   const productIds = new Set<string>();
   const returnIds = new Set<string>();
+  let expectedContactTotal: number | null = null;
   const datasets: {
     path: string;
     params: Record<string, string>;
@@ -1320,10 +2055,49 @@ async function performWorkspaceBootstrap(account: string) {
       { cause },
     );
   };
+  const bootstrapNetworkFetch = originalFetch;
+  const bootstrapFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!bootstrapNetworkFetch) {
+      throw new Error("Offline workspace network fetch is not configured.");
+    }
+    const requestUrl = new URL(
+      input instanceof Request ? input.url : String(input),
+      window.location.href,
+    );
+    const cacheUrl = requestUrl.pathname + requestUrl.search;
+    const response = await bootstrapNetworkFetch(input, init);
+    if (
+      response.ok &&
+      response.headers.get("content-type")?.includes("application/json") &&
+      isOfflineWorkspaceUnlocked(account)
+    ) {
+      try {
+        const payload: unknown = await response.clone().json();
+        const responseSize = new TextEncoder()
+          .encode(JSON.stringify(payload))
+          .byteLength;
+        await saveResponse(
+          account,
+          cacheUrl,
+          payload,
+          responseSize,
+          generation,
+        );
+      } catch (error) {
+        responseStorageFailures.set(response, { url: cacheUrl, error });
+        reportOfflineStorageError(error, {
+          accountKey: account,
+          operation: "cache-bootstrap-response",
+          url: cacheUrl,
+        });
+      }
+    }
+    return response;
+  };
   try {
     await setOfflineSnapshotStatus(account, "pending");
     if (!isOfflineWorkspaceUnlocked(account)) return;
-    const categoriesResponse = await fetch("/api/categories", {
+    const categoriesResponse = await bootstrapFetch("/api/categories", {
       cache: "no-store",
     });
     if (!isOfflineWorkspaceUnlocked(account)) return;
@@ -1349,7 +2123,7 @@ async function performWorkspaceBootstrap(account: string) {
         });
         if (cursor) params.set("cursor", cursor);
         const requestUrl = `${dataset.path}?${params}`;
-        const response = await fetch(requestUrl, {
+        const response = await bootstrapFetch(requestUrl, {
           cache: "no-store",
         });
         if (!isOfflineWorkspaceUnlocked(account)) return;
@@ -1368,6 +2142,18 @@ async function performWorkspaceBootstrap(account: string) {
           throw new Error(`Incomplete offline bootstrap response from ${dataset.path}`);
         }
         const records = (result as Record<string, unknown>)[dataset.collection] as unknown[];
+        if (dataset.collection === "contacts") {
+          const total = (result as { total?: unknown }).total;
+          if (
+            typeof total !== "number" ||
+            !Number.isSafeInteger(total) ||
+            total < 0 ||
+            (expectedContactTotal !== null && total !== expectedContactTotal)
+          ) {
+            throw new Error("Offline contact page totals are missing or inconsistent.");
+          }
+          expectedContactTotal = total;
+        }
         if (
           dataset.collection === "invoices" ||
           dataset.collection === "contacts" ||
@@ -1394,18 +2180,36 @@ async function performWorkspaceBootstrap(account: string) {
         if (nextCursor !== null && nextCursor !== undefined && typeof nextCursor !== "string") {
           throw new Error(`Invalid pagination cursor from ${dataset.path}`);
         }
+        if (dataset.collection === "contacts" && typeof nextCursor === "string") {
+          const lastContact = records.at(-1);
+          if (
+            records.length !== 25 ||
+            !lastContact ||
+            typeof lastContact !== "object" ||
+            Array.isArray(lastContact) ||
+            (lastContact as { id?: unknown }).id !== nextCursor
+          ) {
+            throw new Error("Offline contact page cursor does not match its last contact.");
+          }
+        }
         cursor = typeof nextCursor === "string" ? nextCursor : null;
         pages += 1;
         if (pages >= 1000 && cursor) {
           throw new Error(`Offline bootstrap page limit reached for ${dataset.path}`);
         }
       } while (cursor);
+      if (
+        dataset.collection === "contacts" &&
+        contactIds.size !== expectedContactTotal
+      ) {
+        throw new Error("Offline contact pagination did not retrieve the reported total.");
+      }
     }
 
     for (const productId of productIds) {
       if (!isOfflineWorkspaceUnlocked(account)) return;
       const detailUrl = `/api/products/${encodeURIComponent(productId)}`;
-      const detailResponse = await fetch(detailUrl, { cache: "no-store" });
+      const detailResponse = await bootstrapFetch(detailUrl, { cache: "no-store" });
       if (!isOfflineWorkspaceUnlocked(account)) return;
       assertResponseWasSaved(detailResponse, detailUrl);
       if (!detailResponse.ok) {
@@ -1422,7 +2226,7 @@ async function performWorkspaceBootstrap(account: string) {
       }
 
       const requestUrl = `/api/products/${encodeURIComponent(productId)}/movements`;
-      const response = await fetch(requestUrl, { cache: "no-store" });
+      const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
       if (!isOfflineWorkspaceUnlocked(account)) return;
       assertResponseWasSaved(response, requestUrl);
       if (!response.ok) {
@@ -1442,7 +2246,7 @@ async function performWorkspaceBootstrap(account: string) {
     for (const invoiceId of invoiceIds) {
       if (!isOfflineWorkspaceUnlocked(account)) return;
       const requestUrl = `/api/invoices/${encodeURIComponent(invoiceId)}`;
-      const response = await fetch(requestUrl, { cache: "no-store" });
+      const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
       if (!isOfflineWorkspaceUnlocked(account)) return;
       assertResponseWasSaved(response, requestUrl);
       if (!response.ok) {
@@ -1457,13 +2261,14 @@ async function performWorkspaceBootstrap(account: string) {
         !invoice ||
         typeof invoice !== "object" ||
         Array.isArray(invoice) ||
-        typeof (invoice as Record<string, unknown>).id !== "string"
+        (invoice as Record<string, unknown>).id !== invoiceId ||
+        !Array.isArray((invoice as Record<string, unknown>).items)
       ) {
         throw new Error(`Invalid offline bootstrap response from ${requestUrl}`);
       }
 
       const revisionsUrl = `/api/invoices/${encodeURIComponent(invoiceId)}/revisions`;
-      const revisionsResponse = await fetch(revisionsUrl, { cache: "no-store" });
+      const revisionsResponse = await bootstrapFetch(revisionsUrl, { cache: "no-store" });
       if (!isOfflineWorkspaceUnlocked(account)) return;
       assertResponseWasSaved(revisionsResponse, revisionsUrl);
       if (!revisionsResponse.ok) {
@@ -1478,6 +2283,7 @@ async function performWorkspaceBootstrap(account: string) {
       ) {
         throw new Error(`Invalid offline revision response from ${revisionsUrl}`);
       }
+      invoiceDetailsFetched.add(invoiceId);
     }
 
     const fetchContactPages = async (
@@ -1488,12 +2294,18 @@ async function performWorkspaceBootstrap(account: string) {
     ) => {
       let cursor: string | null = null;
       let pages = 0;
+      const pageRecords: Array<{
+        cursor: string | null;
+        nextCursor: string | null;
+        payload: Record<string, unknown>;
+      }> = [];
       do {
+        const requestedCursor = cursor;
         const params = new URLSearchParams(baseParams);
         if (cursor) params.set("cursor", cursor);
         const requestUrl =
           `/api/contacts/${encodeURIComponent(contactId)}/${endpoint}?${params}`;
-        const response = await fetch(requestUrl, { cache: "no-store" });
+        const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
         if (!isOfflineWorkspaceUnlocked(account)) return;
         assertResponseWasSaved(response, requestUrl);
         if (!response.ok) {
@@ -1514,11 +2326,110 @@ async function performWorkspaceBootstrap(account: string) {
           throw new Error(`Invalid pagination cursor from ${requestUrl}`);
         }
         cursor = typeof nextCursor === "string" ? nextCursor : null;
+        pageRecords.push({
+          cursor: requestedCursor,
+          nextCursor: cursor,
+          payload: result as Record<string, unknown>,
+        });
+        if (endpoint === "invoices") {
+          for (const invoice of (result as { invoices: unknown[] }).invoices) {
+            if (
+              invoice &&
+              typeof invoice === "object" &&
+              !Array.isArray(invoice) &&
+              typeof (invoice as { id?: unknown }).id === "string"
+            ) {
+              invoiceIds.add((invoice as { id: string }).id);
+            }
+          }
+        }
         pages += 1;
         if (pages >= 1000 && cursor) {
           throw new Error(`Offline bootstrap page limit reached for ${requestUrl}`);
         }
       } while (cursor);
+
+      if (endpoint === "ledger") {
+        const ledgerValidation = validateOfflineLedgerPageChain(
+          pageRecords.map((page) => {
+            const payload = page.payload;
+            const summary = payload.summary as
+              | { transactionCount?: unknown }
+              | undefined;
+            return {
+              cursor: page.cursor,
+              nextCursor: page.nextCursor,
+              entries: (payload.entries as unknown[]) ?? [],
+              transactionCount: summary?.transactionCount,
+            };
+          }),
+          {
+            pageSize: 50,
+            requireTransactionCount: true,
+            requireCanonicalEntries: true,
+          },
+        );
+        if (!ledgerValidation.complete) {
+          throw new Error(
+            `Offline ledger pages for contact ${contactId} are incomplete: ${ledgerValidation.message}`,
+          );
+        }
+        let expectedAvailableCredit: string | null = null;
+        for (const page of pageRecords) {
+          const contact = page.payload.contact;
+          const summary = page.payload.summary as
+            | { transactionCount?: unknown }
+            | undefined;
+          const customerCredit = page.payload.customerCredit as
+            | { availableAmount?: unknown }
+            | undefined;
+          if (
+            !contact ||
+            typeof contact !== "object" ||
+            (contact as { id?: unknown }).id !== contactId ||
+            !summary ||
+            !customerCredit ||
+            typeof customerCredit.availableAmount !== "string"
+          ) {
+            throw new Error(
+              `Offline ledger dependencies for contact ${contactId} are incomplete.`,
+            );
+          }
+          try {
+            if (BigInt(customerCredit.availableAmount) < 0n) {
+              throw new Error("negative available credit");
+            }
+          } catch {
+            throw new Error(
+              `Offline customer credit for contact ${contactId} is invalid.`,
+            );
+          }
+          if (
+            expectedAvailableCredit !== null &&
+            expectedAvailableCredit !== customerCredit.availableAmount
+          ) {
+            throw new Error(
+              `Offline customer credit changed across pages for contact ${contactId}.`,
+            );
+          }
+          expectedAvailableCredit = customerCredit.availableAmount;
+        }
+      } else {
+        const invoiceValidation = validateOfflineContactInvoicePageChain(
+          pageRecords.map((page) => ({
+            cursor: page.cursor,
+            nextCursor: page.nextCursor,
+            invoices: (page.payload.invoices as unknown[]) ?? [],
+          })),
+          Number(baseParams.limit ?? "50"),
+        );
+        if (!invoiceValidation.complete) {
+          throw new Error(
+            `Offline invoice pages for contact ${contactId} are incomplete: ${invoiceValidation.message}`,
+          );
+        }
+      }
+      return pageRecords.map((page) => page.payload);
     };
 
     for (const contactId of contactIds) {
@@ -1532,7 +2443,54 @@ async function performWorkspaceBootstrap(account: string) {
       );
     }
 
-    const needsReviewResponse = await fetch("/api/products/needs-review", {
+    for (const invoiceId of invoiceIds) {
+      if (invoiceDetailsFetched.has(invoiceId)) continue;
+      if (!isOfflineWorkspaceUnlocked(account)) return;
+      const requestUrl = `/api/invoices/${encodeURIComponent(invoiceId)}`;
+      const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
+      if (!isOfflineWorkspaceUnlocked(account)) return;
+      assertResponseWasSaved(response, requestUrl);
+      if (!response.ok) {
+        throw new Error(`Offline bootstrap failed for ${requestUrl}: ${response.status}`);
+      }
+      const result: unknown = await response.json();
+      const invoice =
+        result && typeof result === "object" && !Array.isArray(result)
+          ? (result as Record<string, unknown>).invoice
+          : null;
+      if (
+        !invoice ||
+        typeof invoice !== "object" ||
+        Array.isArray(invoice) ||
+        (invoice as Record<string, unknown>).id !== invoiceId ||
+        !Array.isArray((invoice as Record<string, unknown>).items)
+      ) {
+        throw new Error(`Invalid offline bootstrap response from ${requestUrl}`);
+      }
+      const revisionsUrl = `/api/invoices/${encodeURIComponent(invoiceId)}/revisions`;
+      const revisionsResponse = await bootstrapFetch(revisionsUrl, {
+        cache: "no-store",
+      });
+      if (!isOfflineWorkspaceUnlocked(account)) return;
+      assertResponseWasSaved(revisionsResponse, revisionsUrl);
+      if (!revisionsResponse.ok) {
+        throw new Error(
+          `Offline bootstrap failed for ${revisionsUrl}: ${revisionsResponse.status}`,
+        );
+      }
+      const revisionsResult: unknown = await revisionsResponse.json();
+      if (
+        !revisionsResult ||
+        typeof revisionsResult !== "object" ||
+        Array.isArray(revisionsResult) ||
+        !Array.isArray((revisionsResult as Record<string, unknown>).revisions)
+      ) {
+        throw new Error(`Invalid offline revision response from ${revisionsUrl}`);
+      }
+      invoiceDetailsFetched.add(invoiceId);
+    }
+
+    const needsReviewResponse = await bootstrapFetch("/api/products/needs-review", {
       cache: "no-store",
     });
     if (!isOfflineWorkspaceUnlocked(account)) return;
@@ -1560,7 +2518,7 @@ async function performWorkspaceBootstrap(account: string) {
       const params = new URLSearchParams({ type: "ALL", limit: "100" });
       if (returnCursor) params.set("cursor", returnCursor);
       const requestUrl = `/api/returns?${params}`;
-      const returnsResponse = await fetch(requestUrl, { cache: "no-store" });
+      const returnsResponse = await bootstrapFetch(requestUrl, { cache: "no-store" });
       if (!isOfflineWorkspaceUnlocked(account)) return;
       assertResponseWasSaved(returnsResponse, requestUrl);
       if (!returnsResponse.ok) {
@@ -1613,7 +2571,7 @@ async function performWorkspaceBootstrap(account: string) {
       }
       const requestUrl =
         `/api/returns/${encodeURIComponent(returnId)}?type=${returnRecord.type}`;
-      const response = await fetch(requestUrl, { cache: "no-store" });
+      const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
       if (!isOfflineWorkspaceUnlocked(account)) return;
       assertResponseWasSaved(response, requestUrl);
       if (!response.ok) {
@@ -1624,13 +2582,15 @@ async function performWorkspaceBootstrap(account: string) {
         !result ||
         typeof result !== "object" ||
         Array.isArray(result) ||
-        typeof (result as Record<string, unknown>).id !== "string"
+        !((result as Record<string, unknown>).return) ||
+        typeof ((result as Record<string, unknown>).return as
+          { id?: unknown }).id !== "string"
       ) {
         throw new Error(`Invalid offline return detail response from ${requestUrl}`);
       }
     }
 
-    const dashboardResponse = await fetch("/api/dashboard", { cache: "no-store" });
+    const dashboardResponse = await bootstrapFetch("/api/dashboard", { cache: "no-store" });
     if (!isOfflineWorkspaceUnlocked(account)) return;
     assertResponseWasSaved(dashboardResponse, "/api/dashboard");
     if (!dashboardResponse.ok) {
@@ -1638,7 +2598,7 @@ async function performWorkspaceBootstrap(account: string) {
     }
     await dashboardResponse.json();
 
-    const reportsResponse = await fetch("/api/reports?", { cache: "no-store" });
+    const reportsResponse = await bootstrapFetch("/api/reports?", { cache: "no-store" });
     if (!isOfflineWorkspaceUnlocked(account)) return;
     assertResponseWasSaved(reportsResponse, "/api/reports");
     if (!reportsResponse.ok) {
@@ -1668,7 +2628,7 @@ async function performWorkspaceBootstrap(account: string) {
         to: to.toISOString(),
       });
       const requestUrl = `/api/reports?${params}`;
-      const response = await fetch(requestUrl, { cache: "no-store" });
+      const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
       if (!isOfflineWorkspaceUnlocked(account)) return;
       assertResponseWasSaved(response, requestUrl);
       if (!response.ok) {
@@ -1685,7 +2645,7 @@ async function performWorkspaceBootstrap(account: string) {
       }
     }
 
-    await setOfflineSnapshotStatus(account, "complete", new Date().toISOString());
+    await publishLedgerSnapshot(account, generation);
   } catch (error) {
     if (!isOfflineWorkspaceUnlocked(account)) return;
     try {
@@ -1693,7 +2653,7 @@ async function performWorkspaceBootstrap(account: string) {
         error instanceof Error
           ? error.message
           : "دریافت کامل اطلاعات آفلاین ناموفق بود.";
-      await setOfflineSnapshotStatus(account, "error", undefined, message);
+      await failLedgerSnapshotGeneration(account, generation, message);
     } catch (statusError) {
       throw new AggregateError(
         [error, statusError],
@@ -1953,10 +2913,31 @@ export async function removeOfflineOutboxOperation(
 
 export async function getCachedEndpointPayloads(account: string, endpoint: string) {
   const responses = await getCachedApiResponses(account);
-  return responses
-    .filter((response) =>
-      new URL(response.url, window.location.origin).pathname === endpoint
-    )
+  const workspace = await getActiveOfflineWorkspace();
+  const activeGeneration =
+    workspace?.accountKey === account &&
+    hasCompleteLedgerSnapshot(workspace, account)
+      ? workspace.ledgerSnapshotGeneration
+      : null;
+  const snapshotResponses = activeGeneration
+    ? responses.filter((response) =>
+        response.snapshotGeneration === activeGeneration &&
+        new URL(response.url, window.location.origin).pathname === endpoint &&
+        response.key === snapshotResponseKey(
+          account,
+          activeGeneration,
+          response.url,
+        )
+      )
+    : [];
+  const selectedResponses = snapshotResponses.length > 0
+    ? snapshotResponses
+    : responses.filter((response) =>
+        response.key === `${account}|${response.url}` &&
+        new URL(response.url, window.location.origin).pathname === endpoint
+      );
+  return selectedResponses
+    .sort((left, right) => left.savedAt.localeCompare(right.savedAt))
     .map((response) => response.payload);
 }
 
