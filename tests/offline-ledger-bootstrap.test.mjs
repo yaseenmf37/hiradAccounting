@@ -96,6 +96,12 @@ const returnRecord = {
   items: [],
   payments: [],
 };
+const purchaseReturnRecord = {
+  ...returnRecord,
+  type: "PURCHASE",
+  returnNumber: "PR-1",
+  invoiceNumber: "PUR-1",
+};
 
 let failLedgerRequest = false;
 let networkAvailable = true;
@@ -223,16 +229,29 @@ browserWindow.fetch = async (input) => {
     });
   }
   if (url.pathname === "/api/returns") {
-    return Response.json({ returns: [returnRecord], nextCursor: null });
+    return Response.json({
+      returns: [returnRecord, purchaseReturnRecord],
+      nextCursor: null,
+    });
   }
   if (url.pathname === "/api/returns/return-1") {
+    const type = url.searchParams.get("type");
+    const detailRecord = type === "PURCHASE"
+      ? purchaseReturnRecord
+      : returnRecord;
     return Response.json({
       return: {
-        ...returnRecord,
+        ...detailRecord,
+        invoiceType: type,
+        invoiceDate: "2026-03-01T00:00:00.000Z",
+        contactPhone: null,
+        contactAddress: null,
         items: [{
-          id: "return-item-1",
+          id: `return-item-${type}`,
           productId: "product-review-1",
-          productName: "کالای نیازمند بررسی",
+          productName: type === "PURCHASE"
+            ? "کالای خریداری‌شده"
+            : "کالای فروخته‌شده",
           productSku: "REV-1",
           productUnit: "عدد",
           quantity: "1",
@@ -420,7 +439,23 @@ test("multi-page ledger snapshot activates atomically and survives an interrupte
   const offlineReturnDetail = await browserWindow.fetch(
     "/api/returns/return-1?type=SALE",
   );
-  assert.equal((await offlineReturnDetail.json()).return.id, "return-1");
+  const offlineReturnDetailData = await offlineReturnDetail.json();
+  assert.equal(offlineReturnDetailData.return.id, "return-1");
+  assert.equal(offlineReturnDetailData.return.invoiceNumber, "INV-0");
+  assert.equal(
+    offlineReturnDetailData.return.items[0].productName,
+    "کالای فروخته‌شده",
+  );
+  const offlinePurchaseReturnDetail = await browserWindow.fetch(
+    "/api/returns/return-1?type=PURCHASE",
+  );
+  const offlinePurchaseReturnDetailData =
+    await offlinePurchaseReturnDetail.json();
+  assert.equal(offlinePurchaseReturnDetailData.return.type, "PURCHASE");
+  assert.equal(
+    offlinePurchaseReturnDetailData.return.items[0].productName,
+    "کالای خریداری‌شده",
+  );
   const reportParams = new URLSearchParams({
     from: "2026-03-01T00:00:00.000Z",
     to: "2026-03-31T23:59:59.999Z",
@@ -457,6 +492,20 @@ test("multi-page ledger snapshot activates atomically and survives an interrupte
   assert.equal(secondLedgerData.offlineSnapshotGeneration, offlineLedgerData.offlineSnapshotGeneration);
   assert.equal(secondLedgerData.offlineSnapshotAt, offlineLedgerData.offlineSnapshotAt);
   assert.equal(secondLedgerData.entries.length, 1);
+
+  const filteredLedger = await browserWindow.fetch(
+    "/api/contacts/contact-1/ledger?limit=50&startDate=2026-01-20&endDate=2026-02-20",
+  );
+  const filteredLedgerData = await filteredLedger.json();
+  assert.equal(filteredLedgerData.offlineComplete, true);
+  assert.equal(filteredLedgerData.summary.transactionCount, 32);
+
+  const filteredContactInvoices = await browserWindow.fetch(
+    "/api/contacts/contact-1/invoices?limit=50&settlement=all&startDate=2026-01-20&endDate=2026-02-20",
+  );
+  const filteredContactInvoiceData = await filteredContactInvoices.json();
+  assert.equal(filteredContactInvoiceData.offlineComplete, true);
+  assert.equal(filteredContactInvoiceData.invoices.length, 32);
 
   const secondInvoicePage = await browserWindow.fetch(
     `/api/contacts/contact-1/invoices?limit=50&settlement=all&cursor=${encodeURIComponent(firstInvoiceData.nextCursor)}`,

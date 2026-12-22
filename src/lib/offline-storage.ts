@@ -1185,11 +1185,7 @@ export async function getOfflineLedgerFallback(
     ) continue;
     generationMatches += 1;
     const params = responseUrl.searchParams;
-    if (
-      params.has("startDate") ||
-      params.has("endDate") ||
-      params.get("limit") !== "50"
-    ) continue;
+    if (params.get("limit") !== "50") continue;
     queryMatches += 1;
     const cursor = params.get("cursor");
     if (seenUrls.has(responseUrl.pathname + responseUrl.search)) continue;
@@ -1488,8 +1484,6 @@ export async function getOfflineContactInvoicesFallback(
     ) continue;
     const params = responseUrl.searchParams;
     if (
-      params.has("startDate") ||
-      params.has("endDate") ||
       params.get("settlement") !== "all" ||
       params.get("limit") !== "50"
     ) continue;
@@ -2444,7 +2438,10 @@ async function performWorkspaceBootstrap(account: string) {
   const invoiceDetailsFetched = new Set<string>();
   const contactIds = new Set<string>();
   const productIds = new Set<string>();
-  const returnIds = new Set<string>();
+  const returnDetails = new Map<string, {
+    id: string;
+    type: "SALE" | "PURCHASE";
+  }>();
   let expectedContactTotal: number | null = null;
   const datasets: {
     path: string;
@@ -3046,7 +3043,6 @@ async function performWorkspaceBootstrap(account: string) {
 
     let returnCursor: string | null = null;
     let returnPages = 0;
-    const returnRecords: unknown[] = [];
     do {
       const params = new URLSearchParams({ type: "ALL", limit: "100" });
       if (returnCursor) params.set("cursor", returnCursor);
@@ -3068,7 +3064,6 @@ async function performWorkspaceBootstrap(account: string) {
         throw new Error(`Incomplete offline bootstrap response from ${requestUrl}`);
       }
       const pageRecords = (returnsResult as { returns: unknown[] }).returns;
-      returnRecords.push(...pageRecords);
       for (const record of pageRecords) {
         if (
           record &&
@@ -3078,7 +3073,14 @@ async function performWorkspaceBootstrap(account: string) {
           ((record as { type?: unknown }).type === "SALE" ||
             (record as { type?: unknown }).type === "PURCHASE")
         ) {
-          returnIds.add((record as { id: string }).id);
+          const typedRecord = record as {
+            id: string;
+            type: "SALE" | "PURCHASE";
+          };
+          returnDetails.set(
+            JSON.stringify([typedRecord.type, typedRecord.id]),
+            typedRecord,
+          );
         }
       }
       const nextCursor = (returnsResult as { nextCursor?: unknown }).nextCursor;
@@ -3092,16 +3094,8 @@ async function performWorkspaceBootstrap(account: string) {
       }
     } while (returnCursor);
 
-    for (const returnId of returnIds) {
-      const returnRecord = returnRecords.find(
-        (record) =>
-          record &&
-          typeof record === "object" &&
-          (record as { id?: unknown }).id === returnId,
-      ) as { type?: unknown } | undefined;
-      if (!returnRecord || (returnRecord.type !== "SALE" && returnRecord.type !== "PURCHASE")) {
-        throw new Error("Invalid return record in offline snapshot.");
-      }
+    for (const returnRecord of returnDetails.values()) {
+      const returnId = returnRecord.id;
       const requestUrl =
         `/api/returns/${encodeURIComponent(returnId)}?type=${returnRecord.type}`;
       const response = await bootstrapFetch(requestUrl, { cache: "no-store" });
