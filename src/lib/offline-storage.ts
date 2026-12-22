@@ -483,21 +483,45 @@ export async function verifyOfflineUnlockCredential(
   businessId: string,
   password: string
 ) {
+  const accountIdentityAvailable = Boolean(userId && businessId);
   const account = accountKey(userId, businessId);
+  logOfflineWorkspaceDiagnostic("unlock-attempt", {
+    accountIdentityAvailable,
+    workspaceUnlockedBeforeAttempt: isOfflineWorkspaceUnlocked(account),
+  });
   const database = await openDatabase();
   const { keyRecord, credentialRecord } = await getAccountKeyAndCredential(
     database,
     account
   );
-  if (!isValidCredentialRecord(credentialRecord)) return false;
+  if (!isValidCredentialRecord(credentialRecord)) {
+    logOfflineWorkspaceDiagnostic("unlock-rejected", {
+      accountIdentityAvailable,
+      workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+      reason: "credential-record-invalid",
+    });
+    return false;
+  }
 
   let valid: boolean;
   try {
     valid = await verifyCredentialRecord(password, credentialRecord);
   } catch {
+    logOfflineWorkspaceDiagnostic("unlock-rejected", {
+      accountIdentityAvailable,
+      workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+      reason: "credential-verification-error",
+    });
     return false;
   }
-  if (!valid) return false;
+  if (!valid) {
+    logOfflineWorkspaceDiagnostic("unlock-rejected", {
+      accountIdentityAvailable,
+      workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+      reason: "credential-mismatch",
+    });
+    return false;
+  }
 
   if (isWrappedKeyRecord(keyRecord)) {
     try {
@@ -509,13 +533,25 @@ export async function verifyOfflineUnlockCredential(
       return true;
     } catch (error) {
       if (error instanceof DOMException && error.name === "OperationError") {
+        logOfflineWorkspaceDiagnostic("unlock-rejected", {
+          accountIdentityAvailable,
+          workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+          reason: "data-key-unwrapping-failed",
+        });
         return false;
       }
       throw error;
     }
   }
 
-  if (!keyRecord || !("key" in keyRecord)) return false;
+  if (!keyRecord || !("key" in keyRecord)) {
+    logOfflineWorkspaceDiagnostic("unlock-rejected", {
+      accountIdentityAvailable,
+      workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+      reason: "key-record-missing",
+    });
+    return false;
+  }
   const records = await getAccountEncryptedRecords(database, account);
   const key = await migrateAccountEncryption(
     database,
@@ -864,6 +900,11 @@ function lockOfflineAccountInMemory(account: string) {
   encryptionKeyIds.delete(account);
   offlineAuthorizations.delete(account);
   if (configuredAccountKey === account) configuredAccountKey = null;
+  logOfflineWorkspaceDiagnostic("workspace-locked", {
+    accountIdentityAvailable: Boolean(account),
+    workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+    reason: "lock-request-applied",
+  });
   window.dispatchEvent(new CustomEvent("hirad-offline-workspace-locked", {
     detail: { account },
   }));
@@ -1011,6 +1052,8 @@ async function findSnapshotResponse(
   generation: string,
   url: string,
 ) {
+  const requestUrl = new URL(url, window.location.origin);
+  const lookupKey = snapshotKeyDescription(account, generation, requestUrl);
   const database = await openDatabase();
   const transaction = database.transaction(RESPONSE_STORE, "readonly");
   const cached = (await requestResult(
@@ -1018,18 +1061,51 @@ async function findSnapshotResponse(
       snapshotResponseKey(account, generation, url),
     ),
   )) as CachedApiResponse | undefined;
-  if (!cached || cached.snapshotGeneration !== generation) return undefined;
+  if (!cached) {
+    logOfflineSnapshotDiagnostic("snapshot-lookup", requestUrl, {
+      generation: generation.slice(0, 8),
+      lookupKey,
+      result: "miss",
+      reason: "indexeddb-key-not-found",
+    });
+    return undefined;
+  }
+  if (cached.snapshotGeneration !== generation) {
+    logOfflineSnapshotDiagnostic("snapshot-lookup", requestUrl, {
+      generation: generation.slice(0, 8),
+      lookupKey,
+      result: "miss",
+      reason: "stored-generation-mismatch",
+    });
+    return undefined;
+  }
 
-  const key = await getAccountEncryptionKey(account);
-  const plaintext = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: new Uint8Array(cached.iv) },
-    key,
-    cached.ciphertext,
-  );
-  return {
-    ...cached,
-    payload: JSON.parse(new TextDecoder().decode(plaintext)) as unknown,
-  } satisfies DecryptedCachedApiResponse;
+  try {
+    const key = await getAccountEncryptionKey(account);
+    const plaintext = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: new Uint8Array(cached.iv) },
+      key,
+      cached.ciphertext,
+    );
+    const result = {
+      ...cached,
+      payload: JSON.parse(new TextDecoder().decode(plaintext)) as unknown,
+    } satisfies DecryptedCachedApiResponse;
+    logOfflineSnapshotDiagnostic("snapshot-lookup", requestUrl, {
+      generation: generation.slice(0, 8),
+      lookupKey,
+      result: "hit",
+    });
+    return result;
+  } catch (error) {
+    logOfflineSnapshotDiagnostic("snapshot-lookup", requestUrl, {
+      generation: generation.slice(0, 8),
+      lookupKey,
+      result: "rejected",
+      reason: error instanceof Error ? error.name : "unknown-read-error",
+    });
+    throw error;
+  }
 }
 
 function getAccountEncryptionKey(account: string): Promise<CryptoKey> {
@@ -1066,6 +1142,13 @@ export async function getOfflineLedgerFallback(
   const contactId = decodeURIComponent(match[1]);
   const workspace = await getActiveOfflineWorkspace();
   if (!workspace || !hasCompleteLedgerSnapshot(workspace, account)) {
+    logOfflineSnapshotDiagnostic("ledger-fallback", url, {
+      generation: workspace?.ledgerSnapshotGeneration?.slice(0, 8) ?? null,
+      result: "rejected",
+      reason: "no-valid-active-ledger-snapshot",
+      snapshotStatus: workspace?.snapshotStatus ?? "missing",
+      snapshotFormatValid: workspace?.ledgerSnapshotFormatVersion === 2,
+    });
     return {
       offlineIncomplete: true,
       message: "اطلاعات دفتر حساب آفلاین کامل نیست؛ گردش حساب قطعی قابل نمایش نیست.",
@@ -1080,6 +1163,9 @@ export async function getOfflineLedgerFallback(
     generation: string | null;
   }> = [];
   const seenUrls = new Set<string>();
+  let pathMatches = 0;
+  let generationMatches = 0;
+  let queryMatches = 0;
   for (const response of responses) {
     const responseUrl = new URL(response.url, window.location.origin);
     if (
@@ -1087,6 +1173,7 @@ export async function getOfflineLedgerFallback(
     ) {
       continue;
     }
+    pathMatches += 1;
     if (
       response.snapshotGeneration !== workspace.ledgerSnapshotGeneration ||
       response.key !== snapshotResponseKey(
@@ -1095,12 +1182,14 @@ export async function getOfflineLedgerFallback(
         response.url,
       )
     ) continue;
+    generationMatches += 1;
     const params = responseUrl.searchParams;
     if (
       params.has("startDate") ||
       params.has("endDate") ||
       params.get("limit") !== "50"
     ) continue;
+    queryMatches += 1;
     const cursor = params.get("cursor");
     if (seenUrls.has(responseUrl.pathname + responseUrl.search)) continue;
     seenUrls.add(responseUrl.pathname + responseUrl.search);
@@ -1151,6 +1240,26 @@ export async function getOfflineLedgerFallback(
     });
   }
 
+  logOfflineSnapshotDiagnostic("ledger-page-scan", url, {
+    generation: workspace.ledgerSnapshotGeneration?.slice(0, 8) ?? null,
+    pathMatches,
+    generationMatches,
+    queryMatches,
+    validPages: ledgerPages.length,
+    result: ledgerPages.length ? "candidate-pages-found" : "miss",
+    ...(ledgerPages.length
+      ? {}
+      : {
+          reason:
+            pathMatches === 0
+              ? "no-contact-ledger-records"
+              : generationMatches === 0
+                ? "active-generation-mismatch"
+                : queryMatches === 0
+                  ? "ledger-query-shape-mismatch"
+                  : "no-valid-ledger-pages",
+        }),
+  });
   if (ledgerPages.length === 0) {
     return {
       offlineIncomplete: true,
@@ -1194,6 +1303,11 @@ export async function getOfflineLedgerFallback(
     },
   );
   if (!chainValidation.complete) {
+    logOfflineSnapshotDiagnostic("ledger-page-validation", url, {
+      generation: workspace.ledgerSnapshotGeneration?.slice(0, 8) ?? null,
+      result: "rejected",
+      reason: "page-chain-incomplete-or-invalid",
+    });
     return {
       offlineIncomplete: true,
       message: chainValidation.message,
@@ -1311,7 +1425,19 @@ export async function getOfflineLedgerFallback(
     endDate: url.searchParams.get("endDate"),
     cursor: url.searchParams.get("cursor"),
   });
-  if ("offlineIncomplete" in ledger) return ledger;
+  if ("offlineIncomplete" in ledger) {
+    logOfflineSnapshotDiagnostic("ledger-fallback", url, {
+      generation: workspace.ledgerSnapshotGeneration?.slice(0, 8) ?? null,
+      result: "rejected",
+      reason: "offline-ledger-builder-rejected-data",
+    });
+    return ledger;
+  }
+  logOfflineSnapshotDiagnostic("ledger-fallback", url, {
+    generation: workspace.ledgerSnapshotGeneration?.slice(0, 8) ?? null,
+    result: "hit",
+    completePages: ledgerPages.length,
+  });
   return {
     ...ledger,
     offlineSnapshotGeneration: workspace.ledgerSnapshotGeneration,
@@ -1517,6 +1643,19 @@ export function isValidOfflineAuthorization(
   return age >= 0 && age <= 7 * 24 * 60 * 60 * 1000;
 }
 
+export function getOfflineWorkspaceOpenBlockReason(
+  account: string,
+  authorization: OfflineAuthorizationSnapshot | null | undefined,
+) {
+  if (!isValidOfflineAuthorization(authorization, account)) {
+    return "authorization-invalid" as const;
+  }
+  if (!isOfflineWorkspaceUnlocked(account)) {
+    return "workspace-locked-during-open" as const;
+  }
+  return null;
+}
+
 function notifyNetworkAvailability(available: boolean) {
   window.dispatchEvent(
     new Event(
@@ -1528,6 +1667,11 @@ function notifyNetworkAvailability(available: boolean) {
 }
 
 function notifyOfflineWorkspaceUnlocked(account: string) {
+  logOfflineWorkspaceDiagnostic("workspace-unlocked", {
+    accountIdentityAvailable: Boolean(account),
+    workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+    reason: "key-installed-in-memory",
+  });
   window.dispatchEvent(new CustomEvent("hirad-offline-workspace-unlocked", {
     detail: { account },
   }));
@@ -1571,17 +1715,118 @@ function isBootstrapManagedApiPath(pathname: string) {
   );
 }
 
+function offlineDiagnosticRoute(pathname: string) {
+  if (/^\/api\/contacts\/[^/]+\/ledger$/.test(pathname)) {
+    return "/api/contacts/:contactId/ledger";
+  }
+  if (pathname === "/api/products/needs-review") {
+    return pathname;
+  }
+  if (/^\/api\/products\/[^/]+$/.test(pathname)) {
+    return "/api/products/:productId";
+  }
+  if (/^\/api\/products\/[^/]+\/movements$/.test(pathname)) {
+    return "/api/products/:productId/movements";
+  }
+  if (/^\/api\/returns\/[^/]+$/.test(pathname)) {
+    return "/api/returns/:returnId";
+  }
+  if (pathname === "/api/returns") return pathname;
+  return null;
+}
+
+function logOfflineSnapshotDiagnostic(
+  event: string,
+  url: URL,
+  details: Record<string, unknown> = {},
+) {
+  const route = offlineDiagnosticRoute(url.pathname);
+  if (!route) return;
+  const query = [...url.searchParams.entries()].map(([name, value]) => ({
+    name,
+    value: ["type", "limit", "settlement"].includes(name) ? value : "<redacted>",
+  }));
+  console.info("[offline-snapshot-diagnostic]", {
+    event,
+    request: {
+      method: typeof details.method === "string" ? details.method : "GET",
+      url: `${route}${query.length ? `?${query.map(({ name, value }) =>
+        `${encodeURIComponent(name)}=${encodeURIComponent(value)}`).join("&")}` : ""}`,
+      query,
+      urlFingerprint: diagnosticFingerprint(url.pathname + url.search),
+    },
+    ...details,
+  });
+}
+
+function logOfflineWorkspaceDiagnostic(
+  event: string,
+  details: Record<string, boolean | string | null>,
+) {
+  console.info("[offline-workspace-diagnostic]", { event, ...details });
+}
+
+function diagnosticFingerprint(value: string) {
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193);
+    second = Math.imul(second ^ code, 0x85ebca6b);
+  }
+  return `${(first >>> 0).toString(16).padStart(8, "0")}${(second >>> 0)
+    .toString(16)
+    .padStart(8, "0")}`;
+}
+
+function snapshotKeyDescription(account: string, generation: string, url: URL) {
+  const route = offlineDiagnosticRoute(url.pathname) ?? url.pathname;
+  const query = [...url.searchParams.keys()]
+    .map((name) => encodeURIComponent(name))
+    .join("&");
+  const key = snapshotResponseKey(
+    account,
+    generation,
+    url.pathname + url.search,
+  );
+  return {
+    template: `account:<redacted>|snapshot|${generation.slice(0, 8)}|${route}${query ? `?${query}` : ""}`,
+    fingerprint: diagnosticFingerprint(key),
+  };
+}
+
 export function configureOfflineWorkspace(
   workspace: Omit<OfflineWorkspace, "accountKey" | "lastOnlineAt" | "authorization">,
 ) {
-  if (typeof window === "undefined" || !workspace.businessId) return;
+  if (typeof window === "undefined") return;
+  const accountIdentityAvailable = Boolean(workspace.userId && workspace.businessId);
+  if (!workspace.businessId) {
+    logOfflineWorkspaceDiagnostic("fetch-wrapper-configuration-skipped", {
+      accountIdentityAvailable,
+      workspaceUnlocked: false,
+      reason: "business-identity-missing",
+    });
+    return;
+  }
 
   const account = accountKey(workspace.userId, workspace.businessId);
-  if (configuredAccountKey === account) return;
+  if (configuredAccountKey === account) {
+    logOfflineWorkspaceDiagnostic("fetch-wrapper-configuration-reused", {
+      accountIdentityAvailable,
+      workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+      reason: "same-account-already-configured",
+    });
+    return;
+  }
   configuredAccountKey = account;
 
   if (!originalFetch) originalFetch = window.fetch.bind(window);
   const networkFetch = originalFetch;
+  logOfflineWorkspaceDiagnostic("fetch-wrapper-configured", {
+    accountIdentityAvailable,
+    workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+    reason: "account-bound",
+  });
 
   window.fetch = async (input, init) => {
     const requestUrl = input instanceof Request ? input.url : String(input);
@@ -1589,32 +1834,126 @@ export function configureOfflineWorkspace(
     const method = (
       init?.method ?? (input instanceof Request ? input.method : "GET")
     ).toUpperCase();
+    const ledgerPath = /^\/api\/contacts\/[^/]+\/ledger$/.test(url.pathname);
+    if (ledgerPath) {
+      logOfflineWorkspaceDiagnostic("ledger-fetch-wrapper-entry", {
+        accountIdentityAvailable,
+        workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+        sameOrigin: url.origin === window.location.origin,
+        apiGetRequest: url.pathname.startsWith("/api/") && method === "GET",
+      });
+    }
     if (
       url.origin !== window.location.origin ||
       !url.pathname.startsWith("/api/") ||
       method !== "GET"
     ) {
+      if (ledgerPath) {
+        logOfflineWorkspaceDiagnostic("ledger-fallback-skipped", {
+          accountIdentityAvailable,
+          workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+          reason:
+            url.origin !== window.location.origin
+              ? "cross-origin-request"
+              : !url.pathname.startsWith("/api/")
+                ? "non-api-request"
+                : "non-get-method",
+        });
+      }
       return networkFetch(input, init);
     }
 
+    logOfflineSnapshotDiagnostic("ui-request", url, {
+      method,
+      online: navigator.onLine,
+    });
     let response: Response;
     try {
       response = await networkFetch(input, init);
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") throw error;
+      logOfflineSnapshotDiagnostic("ui-network-failure", url, {
+        method,
+        online: navigator.onLine,
+        errorType: error instanceof Error ? error.name : "unknown",
+      });
       notifyNetworkAvailability(false);
       try {
-        if (isOfflineWorkspaceUnlocked(account)) {
-          const ledgerRequest =
-            /^\/api\/contacts\/[^/]+\/ledger$/.test(url.pathname);
+        const workspaceUnlocked = isOfflineWorkspaceUnlocked(account);
+        const ledgerRequest = /^\/api\/contacts\/[^/]+\/ledger$/.test(url.pathname);
+        if (ledgerRequest) {
+          logOfflineWorkspaceDiagnostic("ledger-offline-fallback-decision", {
+            accountIdentityAvailable,
+            workspaceUnlocked,
+            requestMatchesLedgerRoute: true,
+            fallbackReached: workspaceUnlocked,
+            skippedReason: workspaceUnlocked ? "none" : "workspace-locked",
+          });
+          if (!workspaceUnlocked) {
+            void getActiveOfflineWorkspace()
+              .then((activeWorkspace) => {
+                logOfflineWorkspaceDiagnostic("ledger-account-identity-match", {
+                  accountIdentityAvailable,
+                  workspaceIdentityAvailable: Boolean(activeWorkspace?.accountKey),
+                  requestedAccountMatchesWorkspace:
+                    activeWorkspace?.accountKey === account,
+                  workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+                  reason: "active-workspace-identity-read",
+                });
+              })
+              .catch(() => {
+                logOfflineWorkspaceDiagnostic("ledger-account-identity-match", {
+                  accountIdentityAvailable,
+                  workspaceIdentityAvailable: false,
+                  requestedAccountMatchesWorkspace: false,
+                  workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+                  reason: "active-workspace-read-failed",
+                });
+              });
+          }
+        }
+        logOfflineSnapshotDiagnostic("offline-lookup-start", url, {
+          method,
+          workspaceUnlocked,
+        });
+        if (workspaceUnlocked) {
           const invoiceRequest =
             /^\/api\/contacts\/[^/]+\/invoices$/.test(url.pathname);
           const invoiceDetailMatch =
             url.pathname.match(/^\/api\/invoices\/([^/]+)$/);
           const workspace = await getActiveOfflineWorkspace();
+          if (ledgerRequest) {
+            logOfflineWorkspaceDiagnostic("ledger-account-identity-match", {
+              accountIdentityAvailable,
+              workspaceIdentityAvailable: Boolean(workspace?.accountKey),
+              requestedAccountMatchesWorkspace:
+                workspace?.accountKey === account,
+              workspaceUnlocked,
+              reason: "active-workspace-identity-read",
+            });
+          }
 
           if (ledgerRequest) {
+            logOfflineWorkspaceDiagnostic("ledger-offline-fallback-entered", {
+              accountIdentityAvailable,
+              workspaceUnlocked,
+              requestMatchesLedgerRoute: true,
+              fallbackReached: true,
+              skippedReason: "none",
+            });
             const ledgerFallback = await getOfflineLedgerFallback(account, url);
+            logOfflineWorkspaceDiagnostic("ledger-offline-fallback-returned", {
+              accountIdentityAvailable,
+              workspaceUnlocked,
+              fallbackReturned: ledgerFallback !== null,
+              snapshotIncomplete: ledgerFallback?.offlineIncomplete ?? false,
+              reason:
+                ledgerFallback === null
+                  ? "ledger-route-not-recognized"
+                  : ledgerFallback.offlineIncomplete
+                    ? "snapshot-incomplete-or-unavailable"
+                    : "snapshot-data-returned",
+            });
             if (ledgerFallback) {
               return Response.json(ledgerFallback, {
                 status: 200,
@@ -1705,7 +2044,17 @@ export function configureOfflineWorkspace(
             });
           }
 
-          if (hasCompleteLedgerSnapshot(workspace, account)) {
+          const validActiveSnapshot = hasCompleteLedgerSnapshot(workspace, account);
+          logOfflineSnapshotDiagnostic("snapshot-generation-check", url, {
+            generation:
+              workspace?.ledgerSnapshotGeneration?.slice(0, 8) ?? null,
+            snapshotStatus: workspace?.snapshotStatus ?? "missing",
+            valid: validActiveSnapshot,
+            reason: validActiveSnapshot
+              ? "active-snapshot-valid"
+              : "no-valid-active-snapshot",
+          });
+          if (validActiveSnapshot) {
             const snapshotResponse = await findSnapshotResponse(
               account,
               workspace!.ledgerSnapshotGeneration!,
@@ -1738,6 +2087,14 @@ export function configureOfflineWorkspace(
             },
           });
         }
+        logOfflineSnapshotDiagnostic("offline-fallback-result", url, {
+          method,
+          result: "miss",
+          reason: activeSnapshotManagesPath
+            ? "active-snapshot-managed-path-not-found"
+            : "no-cached-response",
+          activeSnapshotManagesPath,
+        });
       } catch (cacheError) {
         reportOfflineStorageError(cacheError, {
           accountKey: account,
@@ -1759,6 +2116,23 @@ export function configureOfflineWorkspace(
 
     notifyNetworkAvailability(true);
     if (!response.ok || !response.headers.get("content-type")?.includes("application/json")) {
+      if (ledgerPath) {
+        logOfflineWorkspaceDiagnostic("ledger-fallback-skipped", {
+          accountIdentityAvailable,
+          workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+          fallbackReached: false,
+          skippedReason: !response.ok
+            ? "http-response-not-ok"
+            : "non-json-response",
+        });
+      }
+      logOfflineSnapshotDiagnostic("ui-response-not-cache-fallback", url, {
+        method,
+        status: response.status,
+        contentType: response.headers.get("content-type") ?? "missing",
+        reason: !response.ok ? "http-response-not-ok" : "non-json-response",
+        fallbackAttempted: false,
+      });
       return response;
     }
 
@@ -1926,7 +2300,17 @@ async function beginLedgerSnapshotGeneration(account: string) {
   ) {
     throw new Error("شروع snapshot دفتر حساب با اجرای هم‌زمان جایگزین شد.");
   }
-  return generation;
+  console.info("[offline-snapshot-diagnostic]", {
+    event: "bootstrap-generation-start",
+    candidateGeneration: generation.slice(0, 8),
+    previousActiveGeneration:
+      workspace.ledgerSnapshotGeneration?.slice(0, 8) ?? null,
+    status: workspace.snapshotStatus ?? "missing",
+  });
+  return {
+    generation,
+    previousActiveGeneration: workspace.ledgerSnapshotGeneration ?? null,
+  };
 }
 
 async function publishLedgerSnapshot(account: string, generation: string) {
@@ -1962,7 +2346,14 @@ async function publishLedgerSnapshot(account: string, generation: string) {
     });
   };
   await new Promise<void>((resolve, reject) => {
-    transaction.oncomplete = () => resolve();
+    transaction.oncomplete = () => {
+      console.info("[offline-snapshot-diagnostic]", {
+        event: "bootstrap-published",
+        activeGeneration: generation.slice(0, 8),
+        status: "complete",
+      });
+      resolve();
+    };
     transaction.onerror = () =>
       reject(transaction.error ?? new Error("انتشار snapshot دفتر حساب ناموفق بود."));
     transaction.onabort = () =>
@@ -2023,7 +2414,10 @@ export async function bootstrapOfflineWorkspace(account: string) {
 
 async function performWorkspaceBootstrap(account: string) {
   if (!isOfflineWorkspaceUnlocked(account)) return;
-  const generation = await beginLedgerSnapshotGeneration(account);
+  const { generation, previousActiveGeneration } =
+    await beginLedgerSnapshotGeneration(account);
+  let lastBootstrapTarget = "none";
+  let ledgerBootstrapRequestCount = 0;
   const invoiceIds = new Set<string>();
   const invoiceDetailsFetched = new Set<string>();
   const contactIds = new Set<string>();
@@ -2065,7 +2459,19 @@ async function performWorkspaceBootstrap(account: string) {
       window.location.href,
     );
     const cacheUrl = requestUrl.pathname + requestUrl.search;
+    if (offlineDiagnosticRoute(requestUrl.pathname)) {
+      lastBootstrapTarget = offlineDiagnosticRoute(requestUrl.pathname)!;
+      if (requestUrl.pathname.endsWith("/ledger")) {
+        ledgerBootstrapRequestCount += 1;
+      }
+      logOfflineSnapshotDiagnostic("bootstrap-request", requestUrl, {
+        generation: generation.slice(0, 8),
+      });
+    }
     const response = await bootstrapNetworkFetch(input, init);
+    let cacheResult: "stored" | "not-stored" | "failed" = "not-stored";
+    let cacheReason: string | undefined;
+    let responseSize: number | undefined;
     if (
       response.ok &&
       response.headers.get("content-type")?.includes("application/json") &&
@@ -2073,7 +2479,7 @@ async function performWorkspaceBootstrap(account: string) {
     ) {
       try {
         const payload: unknown = await response.clone().json();
-        const responseSize = new TextEncoder()
+        responseSize = new TextEncoder()
           .encode(JSON.stringify(payload))
           .byteLength;
         await saveResponse(
@@ -2083,7 +2489,10 @@ async function performWorkspaceBootstrap(account: string) {
           responseSize,
           generation,
         );
+        cacheResult = "stored";
       } catch (error) {
+        cacheResult = "failed";
+        cacheReason = error instanceof Error ? error.name : "unknown-storage-error";
         responseStorageFailures.set(response, { url: cacheUrl, error });
         reportOfflineStorageError(error, {
           accountKey: account,
@@ -2091,7 +2500,20 @@ async function performWorkspaceBootstrap(account: string) {
           url: cacheUrl,
         });
       }
+    } else {
+      cacheReason = !response.ok
+        ? "http-response-not-ok"
+        : !response.headers.get("content-type")?.includes("application/json")
+          ? "non-json-response"
+          : "offline-workspace-locked";
     }
+    logOfflineSnapshotDiagnostic("bootstrap-cache-write", requestUrl, {
+      generation: generation.slice(0, 8),
+      result: cacheResult,
+      ...(cacheReason ? { reason: cacheReason } : {}),
+      ...(responseSize === undefined ? {} : { responseBytes: responseSize }),
+      status: response.status,
+    });
     return response;
   };
   try {
@@ -2713,8 +3135,21 @@ async function performWorkspaceBootstrap(account: string) {
     }
 
     await publishLedgerSnapshot(account, generation);
+    console.info("[offline-snapshot-diagnostic]", {
+      event: "bootstrap-coverage",
+      generation: generation.slice(0, 8),
+      ledgerBootstrapRequestCount,
+    });
   } catch (error) {
     if (!isOfflineWorkspaceUnlocked(account)) return;
+    console.info("[offline-snapshot-diagnostic]", {
+      event: "bootstrap-failed",
+      candidateGeneration: generation.slice(0, 8),
+      previousActiveGeneration: previousActiveGeneration?.slice(0, 8) ?? null,
+      lastTargetStage: lastBootstrapTarget,
+      ledgerBootstrapRequestCount,
+      errorType: error instanceof Error ? error.name : "unknown",
+    });
     try {
       const message =
         error instanceof Error

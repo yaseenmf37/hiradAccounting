@@ -5,7 +5,8 @@ import DashboardClient from "@/app/dashboard-client";
 import {
   configureOfflineWorkspace,
   getActiveOfflineWorkspace,
-  isValidOfflineAuthorization,
+  getOfflineWorkspaceOpenBlockReason,
+  isOfflineWorkspaceUnlocked,
   loadOfflineAuthorization,
   verifyOfflineUnlockCredential,
   getOfflineAccountKey,
@@ -62,6 +63,10 @@ export default function OfflineWorkspaceClient() {
     if (!savedWorkspace || unlocking) return;
     setUnlocking(true);
     setError("");
+    const account = getOfflineAccountKey(
+      savedWorkspace.userId,
+      savedWorkspace.businessId,
+    );
     try {
       const verified = await verifyOfflineUnlockCredential(
         savedWorkspace.userId,
@@ -77,19 +82,44 @@ export default function OfflineWorkspaceClient() {
         businessId: savedWorkspace.businessId,
         businessName: savedWorkspace.businessName,
       });
-      const account = getOfflineAccountKey(
-        savedWorkspace.userId,
-        savedWorkspace.businessId,
-      );
       const authorization = await loadOfflineAuthorization(account);
-      if (!isValidOfflineAuthorization(authorization, account)) {
-        setError("مجوز آفلاین معتبر نیست؛ برای دسترسی امن، فضای کاری را دوباره آنلاین آماده کنید.");
+      const openBlockReason = getOfflineWorkspaceOpenBlockReason(
+        account,
+        authorization,
+      );
+      if (openBlockReason) {
+        console.info("[offline-workspace-diagnostic]", {
+          event: "workspace-open-rejected",
+          accountIdentityAvailable: Boolean(savedWorkspace.userId && savedWorkspace.businessId),
+          workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+          authorizationValid: openBlockReason !== "authorization-invalid",
+          reason: openBlockReason,
+        });
+        setError(
+          openBlockReason === "authorization-invalid"
+            ? "مجوز آفلاین معتبر نیست؛ برای دسترسی امن، فضای کاری را دوباره آنلاین آماده کنید."
+            : "فضای آفلاین هنگام بازشدن قفل شد؛ رمز عبور را دوباره وارد کنید.",
+        );
         return;
       }
+      console.info("[offline-workspace-diagnostic]", {
+        event: "workspace-opened",
+        accountIdentityAvailable: Boolean(savedWorkspace.userId && savedWorkspace.businessId),
+        workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+        authorizationValid: true,
+        reason: "unlock-and-authorization-succeeded",
+      });
       setAuthorization(authorization);
       setWorkspace(savedWorkspace);
       setPassword("");
     } catch (unlockError) {
+      console.info("[offline-workspace-diagnostic]", {
+        event: "workspace-unlock-failed",
+        accountIdentityAvailable: Boolean(savedWorkspace.userId && savedWorkspace.businessId),
+        workspaceUnlocked: isOfflineWorkspaceUnlocked(account),
+        authorizationValid: false,
+        reason: "unlock-operation-threw",
+      });
       console.error("Offline workspace unlock failed:", unlockError);
       setError("بازکردن امن فضای آفلاین ناموفق بود.");
     } finally {

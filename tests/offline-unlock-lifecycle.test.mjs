@@ -470,6 +470,35 @@ test("offline authorization denies missing, stale, super-admin, and restricted c
   );
 });
 
+test("a cross-tab lock during authorization loading prevents stale workspace opening", async () => {
+  assert.equal(
+    await storage.verifyOfflineUnlockCredential(userId, businessId, password),
+    true,
+  );
+  assert.equal(
+    storage.getOfflineWorkspaceOpenBlockReason(account, ownerAuthorization),
+    null,
+  );
+
+  let resolveAuthorization;
+  const authorizationRead = new Promise((resolve) => {
+    resolveAuthorization = resolve;
+  });
+  const openAttempt = authorizationRead.then((authorization) =>
+    storage.getOfflineWorkspaceOpenBlockReason(account, authorization),
+  );
+
+  storage.lockOfflineWorkspace(userId, businessId);
+  resolveAuthorization(ownerAuthorization);
+
+  assert.equal(
+    await openAttempt,
+    "workspace-locked-during-open",
+    "authorization loaded after a lock must not reopen the workspace",
+  );
+  assert.equal(storage.isOfflineWorkspaceUnlocked(account), false);
+});
+
 test("locked workspace does not save authorization snapshots", async () => {
   storage.lockOfflineWorkspace(userId, businessId);
   assert.equal(
